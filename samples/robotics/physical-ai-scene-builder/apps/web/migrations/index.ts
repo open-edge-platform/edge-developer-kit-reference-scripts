@@ -21,6 +21,7 @@ import * as migration_20260926_010000_convex_hull_collision from './20260926_010
 import * as migration_20261007_000000_splat_assets from './20261007_000000_splat_assets';
 import * as migration_20261102_000000_object_model_assets from './20261102_000000_object_model_assets';
 import * as migration_20261127_000000_robot_projects from './20261127_000000_robot_projects';
+import * as migration_20261201_000000_robot_asset_flag from './20261201_000000_robot_asset_flag';
 
 export const migrations = [
   {
@@ -122,5 +123,10 @@ export const migrations = [
     up: migration_20261127_000000_robot_projects.up,
     down: migration_20261127_000000_robot_projects.down,
     name: '20261127_000000_robot_projects',
+  },
+  {
+    up: migration_20261201_000000_robot_asset_flag.up,
+    down: migration_20261201_000000_robot_asset_flag.down,
+    name: '20261201_000000_robot_asset_flag',
   },
 ];

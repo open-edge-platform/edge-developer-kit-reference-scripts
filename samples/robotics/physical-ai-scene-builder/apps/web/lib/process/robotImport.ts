@@ -201,6 +201,7 @@ export async function importRobot({
           category: isTexture ? 'general' : 'industrial',
           tags: ['imported-robot', `source:${filename}`, `sha256:${digest}`],
           visibility: 'private',
+          robotAsset: true,
           project: projectId,
           ...(isTexture ? {} : { processingStatus: 'uploaded' as const }),
         },

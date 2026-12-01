@@ -639,6 +639,15 @@ export const Assets: CollectionConfig = {
       },
     },
     {
+      name: 'robotAsset',
+      type: 'checkbox',
+      defaultValue: false,
+      index: true,
+      admin: {
+        description: 'Mesh or texture of an imported robot; kept out of the object library.',
+      },
+    },
+    {
       name: 'visibility',
       type: 'select',
       required: true,
