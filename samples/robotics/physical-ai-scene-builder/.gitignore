@@ -31,7 +31,8 @@ apps/web/public/mujoco
 
 # Runtime data (ROBOTIC_STUDIO_DATA_DIR): uploads, recordings, datasets
 /data
-# Local scratch: downloaded archives, training runs, checkpoints
+# Local scratch: downloaded archives, training runs, checkpoints, MuJoCo Menagerie checkouts and
+# their converted robots (internal/DEVELOPMENT.md "MJCF corpus check")
 /temp
 /runs
 

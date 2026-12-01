@@ -1,6 +1,6 @@
 {
   "name": "mujoco-studio",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "private": true,
   "description": "Browser-based visual editor for building, simulating, and exporting MuJoCo environments.",
   "workspaces": [

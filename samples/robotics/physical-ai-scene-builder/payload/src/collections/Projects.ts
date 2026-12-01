@@ -22,6 +22,20 @@ export const Projects: CollectionConfig = {
     beforeDelete: [
       async ({ id, req }) => {
         // Delete through Payload so scene and asset upload hooks run for direct API deletes too.
+        // Imported robots go first: they own private meshes the asset cleanup below would skip.
+        for (;;) {
+          const robots = await req.payload.find({
+            collection: 'robots',
+            where: { project: { equals: id } },
+            depth: 0,
+            limit: 100,
+            req,
+          });
+          if (!robots.docs.length) break;
+          for (const robot of robots.docs) {
+            await req.payload.delete({ collection: 'robots', id: robot.id, req });
+          }
+        }
         for (;;) {
           const scenes = await req.payload.find({
             collection: 'scenes',

@@ -22,10 +22,13 @@ import {
   editInputSchema,
   imageJobInputSchema,
   imageJobStartSchema,
+  importRobotInputSchema,
+  listRobotsInputSchema,
   objectPhysicsInputSchema,
   placeObjectInputSchema,
   RENDER_CAMERA_MAX_SIZE,
   renderCameraInputSchema,
+  robotImportJobInputSchema,
   robotInputSchema,
   saveInputSchema,
   setHomePoseInputSchema,
@@ -37,14 +40,15 @@ import {
 import { fitCamera, pixelToWorld } from './cameraFit';
 import { compareWithFrame, datasetFrames, datasetTrajectory, listDatasets } from './datasets';
 import { getImageJob, listImages, shareImage, startImageJob } from './imageJobs';
+import { getRobotImportJob, listSharedRobots, startRobotImport } from './robotImports';
 import { MCP_SKILLS, readSkill, skillPrompt, type McpSkillName } from './skills';
 
 export async function handleMcpRequest(request: Request, editorToken: string): Promise<Response> {
   const server = new McpServer(
-    { name: 'physical-ai-scene-builder', version: '0.1.1' },
+    { name: 'physical-ai-scene-builder', version: '0.1.2' },
     {
       instructions:
-        'Author the scene attached by the user in the browser. First call get_scene. Coordinates are MuJoCo Z-up in meters, mass in kg. Read the compiler angle unit and existing MJCF. Use add_table for fixed four-legged tables and list_robots/add_robot for catalog robots such as SO101, and list_assets/add_asset for saved library objects, including image-to-3D generated objects. To generate a new object from an image, call list_images, start_image_to_3d, poll get_image_to_3d_job until it finishes, then add_asset with its libraryAssetId. Position the robot root on the tabletop using apply_scene_operations after reading get_scene. In a scanned room (splat backdrop), call detect_table and add_scan_table so objects have a table to rest on; scan surfaces do not collide by themselves. Use place_object to set objects down on tables or beside each other instead of computing heights, and set_object_physics to give generated objects their real-world size and mass. To check your work, call render_camera for a scene camera (or a free view) and compare the image with the photo the user shared; it shows exactly what recordings capture. Before save_scene, call check_scene and fix its errors (overlaps, falling or unreachable objects). Use small atomic batches, inspect the returned revision after every edit, and save_scene when finished. Do not claim physical reachability from compilation alone. The browser must stay open in Build mode. Existing editor undo works for agent edits. To recreate a photographed workspace for a task, first read the skill resource skill://replicate-scene and follow it. To recreate the workspace of a real robot recording (a LeRobot v3 dataset the user shared; see list_datasets), read skill://replicate-from-dataset instead.',
+        'Author the scene attached by the user in the browser. First call get_scene. Coordinates are MuJoCo Z-up in meters, mass in kg. Read the compiler angle unit and existing MJCF. Use add_table for fixed four-legged tables and list_robots/add_robot for catalog robots such as SO101 or robots already imported from USD or MJCF, and list_assets/add_asset for saved library objects, including image-to-3D generated objects. To bring in a new USD or MJCF robot the user shared as a ZIP, call list_shared_robots, import_robot, poll get_robot_import_job, then add_robot with the new robot id and a position. To generate a new object from an image, call list_images, start_image_to_3d, poll get_image_to_3d_job until it finishes, then add_asset with its libraryAssetId. Position the robot root on the tabletop using apply_scene_operations after reading get_scene. In a scanned room (splat backdrop), call detect_table and add_scan_table so objects have a table to rest on; scan surfaces do not collide by themselves. Use place_object to set objects down on tables or beside each other instead of computing heights, and set_object_physics to give generated objects their real-world size and mass. To check your work, call render_camera for a scene camera (or a free view) and compare the image with the photo the user shared; it shows exactly what recordings capture. Before save_scene, call check_scene and fix its errors (overlaps, falling or unreachable objects). Use small atomic batches, inspect the returned revision after every edit, and save_scene when finished. Do not claim physical reachability from compilation alone. The browser must stay open in Build mode. Existing editor undo works for agent edits. To recreate a photographed workspace for a task, first read the skill resource skill://replicate-scene and follow it. To recreate the workspace of a real robot recording (a LeRobot v3 dataset the user shared; see list_datasets), read skill://replicate-from-dataset instead.',
     },
   );
   const exposed = exposedTools(editorToken);
@@ -209,11 +213,8 @@ export async function handleMcpRequest(request: Request, editorToken: string): P
       'list_robots',
       {
         description:
-          'Browse the robot catalog before adding a robot. Paginated, 24 robots per page.',
-        inputSchema: z.object({
-          page: z.number().int().min(1).default(1),
-          search: z.string().max(100).default(''),
-        }),
+          'Browse the robot catalog before adding a robot: the built-in SO-101 and the USD and MJCF robots imported into this project. Each entry has its id, format (built-in, usd, mjcf), and base (floating or fixed, for imports). Filter with format. Paginated, 24 robots per page.',
+        inputSchema: listRobotsInputSchema,
         annotations: { readOnlyHint: true },
       },
       (input) => execute({ tool: 'list_robots', input }),
@@ -267,11 +268,48 @@ export async function handleMcpRequest(request: Request, editorToken: string): P
       'add_robot',
       {
         description:
-          'Add a catalog robot using the editor asset download and namespacing workflow. Defaults to the origin or splat tabletop. Read get_scene afterward to position the new body.',
+          'Add a catalog robot (built-in or imported from USD or MJCF) using the editor asset download and namespacing workflow. position is the robot root in world meters and yaw its heading in degrees; without them it goes to the origin or the first scanned table top. A floating-base robot (a quadruped or humanoid) rests on that Z; a fixed-base arm has its root there. Returns bodyName; read get_scene afterward for the revision.',
         inputSchema: robotInputSchema,
         annotations: { destructiveHint: false, idempotentHint: true },
       },
       (input) => execute({ tool: 'add_robot', input }),
+    );
+  if (expose('list_shared_robots'))
+    server.registerTool(
+      'list_shared_robots',
+      {
+        description:
+          'List the USD or MJCF robot ZIPs shared with you for import. The user shares one from the editor MCP dialog (Share robot ZIP). If your client has a shell and the user gives you the MCP token, you can also upload one with: curl -H "Authorization: Bearer <token>" -H "Content-Type: application/zip" -H "X-Robot-Name: robot.zip" --data-binary @robot.zip <uploadUrl>. The ZIP holds one robot (a USD robot such as go2.usd with its layers, or one MuJoCo MJCF model folder), at most 1 GB, and lasts only for this MCP connection. Then call import_robot.',
+        inputSchema: z.object({}),
+        annotations: { readOnlyHint: true },
+      },
+      () =>
+        local(() => ({
+          robots: listSharedRobots(editorToken),
+          uploadUrl: `${requestOrigin(request)}/api/mcp/robots`,
+        })),
+    );
+  if (expose('import_robot'))
+    server.registerTool(
+      'import_robot',
+      {
+        description:
+          'Convert a shared USD or MJCF robot ZIP (list_shared_robots) into a robot of the current project. Returns a job immediately; conversion takes seconds to minutes, so poll get_robot_import_job. The robot is then listed by list_robots and added to the scene with add_robot. It is saved to the project, not the scene.',
+        inputSchema: importRobotInputSchema,
+        annotations: { destructiveHint: false, idempotentHint: true },
+      },
+      (input) => local(() => startRobotImport(editorToken, input)),
+    );
+  if (expose('get_robot_import_job'))
+    server.registerTool(
+      'get_robot_import_job',
+      {
+        description:
+          'Read a robot import job: status (running, succeeded, failed), stage, error, and when succeeded the robot (id, name), its summary (bodies, joints, actuators, floatingBase) and the converter warnings (for example joints that start away from zero, or content that was not converted). Pass robot.id to add_robot.',
+        inputSchema: robotImportJobInputSchema,
+        annotations: { readOnlyHint: true },
+      },
+      ({ jobId }) => local(() => getRobotImportJob(editorToken, jobId)),
     );
   if (expose('list_assets'))
     server.registerTool(

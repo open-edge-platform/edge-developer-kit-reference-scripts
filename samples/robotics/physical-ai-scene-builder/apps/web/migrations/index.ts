@@ -20,6 +20,7 @@ import * as migration_20260907_010000_global_so101_template from './20260907_010
 import * as migration_20260926_010000_convex_hull_collision from './20260926_010000_convex_hull_collision';
 import * as migration_20261007_000000_splat_assets from './20261007_000000_splat_assets';
 import * as migration_20261102_000000_object_model_assets from './20261102_000000_object_model_assets';
+import * as migration_20261127_000000_robot_projects from './20261127_000000_robot_projects';
 
 export const migrations = [
   {
@@ -116,5 +117,10 @@ export const migrations = [
     up: migration_20261102_000000_object_model_assets.up,
     down: migration_20261102_000000_object_model_assets.down,
     name: '20261102_000000_object_model_assets',
+  },
+  {
+    up: migration_20261127_000000_robot_projects.up,
+    down: migration_20261127_000000_robot_projects.down,
+    name: '20261127_000000_robot_projects',
   },
 ];

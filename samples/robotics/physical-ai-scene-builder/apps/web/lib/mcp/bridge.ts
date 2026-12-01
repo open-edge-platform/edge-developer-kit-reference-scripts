@@ -25,6 +25,7 @@ interface Session {
   agentToken: string;
   lastSeen: number;
   exposedTools: Set<McpToolName>;
+  projectId: number | null;
   job?: Job;
   requests: Map<string, { fingerprint: string; result: Promise<CommandResult> }>;
 }
@@ -45,6 +46,11 @@ export function isEditorConnected(editorToken: string): boolean {
   return sessions.has(editorToken);
 }
 
+/** The project the connected editor has open; imported robots are saved to it. */
+export function editorProjectId(editorToken: string): number | null {
+  return sessions.get(editorToken)?.projectId ?? null;
+}
+
 function prune() {
   for (const session of sessions.values()) {
     if (!session.job && Date.now() - session.lastSeen > HEARTBEAT_TIMEOUT)
@@ -56,7 +62,10 @@ function exposedSet(tools: readonly McpToolName[]) {
   return new Set([...REQUIRED_MCP_TOOLS, ...tools]);
 }
 
-export function connectEditor(tools: readonly McpToolName[] = DEFAULT_EXPOSED_TOOLS) {
+export function connectEditor(
+  tools: readonly McpToolName[] = DEFAULT_EXPOSED_TOOLS,
+  projectId: number | null = null,
+) {
   prune();
   if (sessions.size >= 16)
     throw new Error('Too many MCP editors are connected. Disconnect an unused editor.');
@@ -65,6 +74,7 @@ export function connectEditor(tools: readonly McpToolName[] = DEFAULT_EXPOSED_TO
     agentToken: randomBytes(32).toString('hex'),
     lastSeen: Date.now(),
     exposedTools: exposedSet(tools),
+    projectId,
     requests: new Map(),
   };
   sessions.set(session.editorToken, session);

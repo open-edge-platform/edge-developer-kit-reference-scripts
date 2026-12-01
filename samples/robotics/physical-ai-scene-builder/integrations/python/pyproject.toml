@@ -3,7 +3,7 @@
 
 [project]
 name = "robotic-studio"
-version = "0.1.1"
+version = "0.1.2"
 description = "Synchronous Python SDK for Physical AI Scene Builder external evaluation."
 # A fresh uv picks the newest Python it can: 3.15 has no PyTorch wheels, hence the bound. 3.14
 # stays allowed for the ROS 2 workspace (Pixi installs this project there); .python-version picks
@@ -58,8 +58,10 @@ test = ["pytest>=8.0", "jsonschema>=4.0"]
 hardware = ["lerobot[feetech]==0.6.0", "mujoco>=3.10.0", "opencv-python-headless"]
 # Converts an uploaded OBJ+MTL+texture into an MJCF asset (web/app/api/assets/obj2mjcf).
 obj2mjcf = ["obj2mjcf>=0.0.25"]
-# Converts an uploaded USD/USDZ asset into a GLB (robotic_studio.usd_import, web/app/api/assets/usd-to-glb).
-usd = ["usd-core>=26.11", "Pillow>=13.0.0"]
+# Converts an uploaded USD/USDZ asset into a GLB (robotic_studio.usd_import, web/app/api/assets/usd-to-glb)
+# and a USD or MJCF robot into robot MJCF (robotic_studio.robot_import, web/app/api/robots/import),
+# which MuJoCo loads and checks.
+usd = ["usd-core>=26.11", "Pillow>=13.0.0", "mujoco>=3.10.0"]
 
 [build-system]
 requires = ["hatchling"]

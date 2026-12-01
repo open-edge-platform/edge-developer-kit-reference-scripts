@@ -4,6 +4,7 @@
 import type { CollectionConfig } from 'payload';
 
 import { publicAccess } from '../access';
+import { deleteUnusedPrivateAssets, idOf } from './privateAssetCleanup';
 
 export const Robots: CollectionConfig = {
   slug: 'robots',
@@ -16,6 +17,18 @@ export const Robots: CollectionConfig = {
     read: publicAccess,
     update: publicAccess,
     delete: publicAccess,
+  },
+  hooks: {
+    afterDelete: [
+      async ({ doc, req }) => {
+        // Imported robots own their private meshes; the built-in robots (no project) share theirs.
+        // Scenes that already inserted the robot keep the meshes they reference.
+        if (idOf(doc.project) === null) return;
+        const meshes: unknown[] = Array.isArray(doc.meshes) ? doc.meshes : [];
+        const meshIds = meshes.map(idOf).filter((id): id is number => id !== null);
+        await deleteUnusedPrivateAssets(meshIds, req);
+      },
+    ],
   },
   fields: [
     {
@@ -60,6 +73,15 @@ export const Robots: CollectionConfig = {
       name: 'tags',
       type: 'text',
       hasMany: true,
+    },
+    {
+      name: 'project',
+      type: 'relationship',
+      relationTo: 'projects',
+      index: true,
+      admin: {
+        description: 'Project that owns an imported robot; empty for the built-in robots.',
+      },
     },
   ],
 };

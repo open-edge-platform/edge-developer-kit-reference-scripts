@@ -5,6 +5,25 @@ SPDX-License-Identifier: Apache-2.0
 
 # Release Notes
 
+## Unreleased (v0.1.2)
+
+### Features
+
+- Robot import: **Build > Robots > Upload robot** takes a USD or MJCF robot as a ZIP and
+  saves it to the open project, where **Add to scene** inserts it like the SO-101. Isaac Sim*
+  exports (Unitree* Go2, G1, H1, B2) and MuJoCo Menagerie* models work as they come; OBJ and STL
+  meshes and textures are kept. A ZIP of several robots is rejected.
+  Imported robots belong to one project. Scene-level content (floors, lights, solver options,
+  keyframes) is dropped with a warning. Not supported: MuJoCo plugins, height fields, `.msh`
+  meshes, USD D6 and mimic joints, and URDF.
+- Robot insertion accepts more MJCF: classes and meshes set in `<default>`, equality joints, tendon
+  side sites, camera and light targets, and `springref` in any angle unit.
+- MCP robot import: an agent can import a USD or MJCF robot ZIP you share (**MCP > Share robot
+  ZIP**, or an upload with its token) with `list_shared_robots`, `import_robot`, and
+  `get_robot_import_job`, then add it with `add_robot`. `import_robot` is off until you expose it.
+  `list_robots` now shows each robot's format and base type, and `add_robot` takes a `position`
+  and `yaw`.
+
 ## v0.1.1 (2026-11-05)
 
 ### Features

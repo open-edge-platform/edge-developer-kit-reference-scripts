@@ -8,6 +8,7 @@ import { exposedToolsSchema } from '@/lib/mcp/contracts';
 import { listDatasets } from '@/lib/mcp/datasets';
 import { listImageJobs, listImages } from '@/lib/mcp/imageJobs';
 import { bearerToken, checkMcpOrigin } from '@/lib/mcp/http';
+import { listRobotImportJobs, listSharedRobots } from '@/lib/mcp/robotImports';
 
 export const runtime = 'nodejs';
 
@@ -20,15 +21,18 @@ const pollSchema = z.object({
     .optional(),
 });
 const toolsSchema = z.object({ tools: exposedToolsSchema });
+const connectSchema = toolsSchema.partial().extend({
+  projectId: z.number().int().positive().nullable().optional(),
+});
 
 export async function POST(request: Request) {
   const denied = checkMcpOrigin(request, true);
   if (denied) return denied;
   try {
     if (!request.headers.has('authorization')) {
-      const body = toolsSchema.partial().safeParse(await request.json().catch(() => ({})));
+      const body = connectSchema.safeParse(await request.json().catch(() => ({})));
       if (!body.success) return Response.json({ error: 'Invalid MCP tools.' }, { status: 400 });
-      return Response.json(connectEditor(body.data.tools), {
+      return Response.json(connectEditor(body.data.tools, body.data.projectId ?? null), {
         headers: { 'Cache-Control': 'no-store' },
       });
     }
@@ -40,6 +44,8 @@ export async function POST(request: Request) {
         command: pollEditor(editorToken, body.data.completion),
         images: listImages(editorToken),
         jobs: listImageJobs(editorToken),
+        robots: listSharedRobots(editorToken),
+        robotJobs: listRobotImportJobs(editorToken),
         datasets: listDatasets(editorToken),
       },
       { headers: { 'Cache-Control': 'no-store' } },
