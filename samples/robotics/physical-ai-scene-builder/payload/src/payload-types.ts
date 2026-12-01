@@ -282,6 +282,10 @@ export interface Asset {
    * Optional project scope for private scene assets.
    */
   project?: (number | null) | Project;
+  /**
+   * Mesh or texture of an imported robot; kept out of the object library.
+   */
+  robotAsset?: boolean | null;
   visibility: 'private' | 'library';
   processingStatus: 'uploaded' | 'queued' | 'processing' | 'ready' | 'failed';
   processingProgress?: number | null;
@@ -583,6 +587,7 @@ export interface AssetsSelect<T extends boolean = true> {
       };
   tags?: T;
   project?: T;
+  robotAsset?: T;
   visibility?: T;
   processingStatus?: T;
   processingProgress?: T;

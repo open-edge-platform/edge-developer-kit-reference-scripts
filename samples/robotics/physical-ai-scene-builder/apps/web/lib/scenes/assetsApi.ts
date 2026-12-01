@@ -178,8 +178,9 @@ export function queryAssets({
     depth: '1',
     sort: '-updatedAt',
     'where[and][0][kind][equals]': kind,
+    'where[and][1][robotAsset][not_equals]': 'true',
   });
-  let conditionIndex = 1;
+  let conditionIndex = 2;
   if (robotMeshIds.length > 0) {
     parameters.set(`where[and][${conditionIndex++}][id][not_in]`, robotMeshIds.join(','));
   }
