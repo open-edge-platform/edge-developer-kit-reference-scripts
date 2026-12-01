@@ -1794,7 +1794,7 @@ wheels = [
 
 [[package]]
 name = "robotic-studio"
-version = "0.1.1"
+version = "0.1.2"
 source = { editable = "." }
 dependencies = [
     { name = "numpy" },
@@ -1839,6 +1839,7 @@ test = [
     { name = "pytest" },
 ]
 usd = [
+    { name = "mujoco" },
     { name = "pillow" },
     { name = "usd-core" },
 ]
@@ -1853,6 +1854,7 @@ requires-dist = [
     { name = "lerobot", extras = ["training"], marker = "extra == 'lerobot'", specifier = "==0.6.0" },
     { name = "mujoco", marker = "extra == 'hardware'", specifier = ">=3.10.0" },
     { name = "mujoco", marker = "extra == 'teleoperation'", specifier = ">=3.10.0" },
+    { name = "mujoco", marker = "extra == 'usd'", specifier = ">=3.10.0" },
     { name = "numpy", specifier = ">=1.24" },
     { name = "obj2mjcf", marker = "extra == 'obj2mjcf'", specifier = ">=0.0.25" },
     { name = "opencv-python-headless", marker = "extra == 'hardware'" },

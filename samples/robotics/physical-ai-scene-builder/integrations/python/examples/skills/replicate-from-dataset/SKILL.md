@@ -43,7 +43,8 @@ photo workflow (`skill://replicate-scene`); read it for the details this skill o
 
 Build the support (`add_table`, or `detect_table` and `add_scan_table` if the scene has a scanned
 room) and add the robot the recording used (`list_robots`, `add_robot`, then `place_object` it on
-the table). For an `so101_follower` recording, use the SO-101.
+the table). For an `so101_follower` recording, use the SO-101. For another robot, `list_robots`
+lists the USD and MJCF robots already imported into the project.
 
 ## 3. Start pose
 

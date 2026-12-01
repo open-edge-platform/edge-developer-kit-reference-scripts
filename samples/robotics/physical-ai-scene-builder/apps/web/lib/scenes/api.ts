@@ -58,6 +58,8 @@ export interface RobotSummary {
   mjcf: string;
   meshes: RobotMesh[];
   tags: string[];
+  /** The owning project of an imported robot; null for the built-in robots. */
+  projectId: number | null;
 }
 
 export interface RobotPage {
@@ -121,6 +123,14 @@ function normalizeRobotMesh(value: unknown): RobotMesh | null {
   };
 }
 
+function relationId(value: unknown): number | null {
+  if (typeof value === 'number') return value;
+  if (value && typeof value === 'object' && 'id' in value && typeof value.id === 'number') {
+    return value.id;
+  }
+  return null;
+}
+
 function normalizeRobot(value: unknown): RobotSummary {
   const record = value as Record<string, unknown>;
   const meshes = Array.isArray(record.meshes)
@@ -137,6 +147,7 @@ function normalizeRobot(value: unknown): RobotSummary {
     tags: Array.isArray(record.tags)
       ? record.tags.filter((tag): tag is string => typeof tag === 'string')
       : [],
+    projectId: relationId(record.project),
   };
 }
 
@@ -241,11 +252,14 @@ export async function listRobots({
   limit = 24,
   search = '',
   tag = '',
+  projectId,
 }: {
   page?: number;
   limit?: number;
   search?: string;
   tag?: string;
+  /** Only built-in robots and this project's imports; every robot when omitted. */
+  projectId?: number;
 } = {}): Promise<RobotPage> {
   const parameters = new URLSearchParams({
     page: String(page),
@@ -254,6 +268,11 @@ export async function listRobots({
     sort: 'name',
   });
   let conditionIndex = 0;
+  if (projectId !== undefined) {
+    parameters.set(`where[and][${conditionIndex}][or][0][project][exists]`, 'false');
+    parameters.set(`where[and][${conditionIndex}][or][1][project][equals]`, String(projectId));
+    conditionIndex++;
+  }
   if (search) {
     parameters.set(`where[and][${conditionIndex}][or][0][name][like]`, search);
     parameters.set(`where[and][${conditionIndex}][or][1][manufacturer][like]`, search);
@@ -293,6 +312,11 @@ export async function listRobotMeshReferences(): Promise<RobotMesh[]> {
 export async function getRobot(robotId: number): Promise<RobotSummary> {
   const response = await request<unknown>(`/api/robots/${robotId}?depth=1`);
   return normalizeRobot(documentFromResponse(response));
+}
+
+/** Deletes an imported robot together with its private meshes. */
+export async function deleteRobot(robotId: number): Promise<void> {
+  await request<unknown>(`/api/robots/${robotId}`, { method: 'DELETE' });
 }
 
 export async function createProject(name: string, description?: string): Promise<ProjectSummary> {

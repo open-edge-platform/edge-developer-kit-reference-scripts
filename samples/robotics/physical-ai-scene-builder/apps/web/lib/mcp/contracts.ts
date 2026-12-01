@@ -175,7 +175,58 @@ export const saveInputSchema = z.object({
 });
 
 export const robotInputSchema = saveInputSchema.extend({
-  robotId: z.number().int().positive(),
+  robotId: z
+    .number()
+    .int()
+    .positive()
+    .describe('Robot id from list_robots or get_robot_import_job.'),
+  position: vector
+    .optional()
+    .describe(
+      'World position of the robot root in meters. Defaults to the origin, or the first scanned table top.',
+    ),
+  yaw: z
+    .number()
+    .min(-360)
+    .max(360)
+    .optional()
+    .describe('Heading about world Z in degrees. Omit for the robot as authored.'),
+});
+
+export const listRobotsInputSchema = z.object({
+  page: z.number().int().min(1).default(1),
+  search: z.string().max(100).default(''),
+  format: z
+    .enum(['all', 'built-in', 'usd', 'mjcf'])
+    .default('all')
+    .describe('built-in: the SO-101; usd and mjcf: robots imported into this project.'),
+});
+
+export const importRobotInputSchema = z.object({
+  requestId: z
+    .string()
+    .uuid()
+    .describe('Unique operation ID. Reuse only to retrieve the same job, never for a new one.'),
+  fileId: z.string().uuid().describe('Robot ZIP id from list_shared_robots.'),
+  name: z
+    .string()
+    .trim()
+    .min(1)
+    .max(120)
+    .optional()
+    .describe('Name in the robot catalog. Defaults to the name in the robot file.'),
+  entry: z
+    .string()
+    .min(1)
+    .max(400)
+    .optional()
+    .describe(
+      'Robot file inside the ZIP, such as go2.xml, when it holds several. The server picks one when omitted and names the others in the warnings.',
+    ),
+});
+
+export const robotImportJobInputSchema = z.object({
+  jobId: z.string().uuid().describe('Job id from import_robot.'),
 });
 
 export const tableInputSchema = tablePlacementSchema.extend(saveInputSchema.shape);
@@ -400,6 +451,9 @@ export const mcpToolNameSchema = z.enum([
   'add_scan_table',
   'clean_splat',
   'add_robot',
+  'list_shared_robots',
+  'import_robot',
+  'get_robot_import_job',
   'list_assets',
   'add_asset',
   'list_images',
@@ -414,8 +468,11 @@ export type McpToolName = z.infer<typeof mcpToolNameSchema>;
 export const MCP_TOOL_NAMES = mcpToolNameSchema.options;
 /** Agents need get_scene's revision before any write, so it cannot be hidden. */
 export const REQUIRED_MCP_TOOLS: readonly McpToolName[] = ['get_scene'];
-/** Generation occupies the GPU for minutes, so users opt in to exposing it. */
-export const DEFAULT_EXPOSED_TOOLS = MCP_TOOL_NAMES.filter((name) => name !== 'start_image_to_3d');
+/** Generation and robot import use the GPU or save to the project, so users opt in to exposing them. */
+const OPT_IN_MCP_TOOLS: readonly McpToolName[] = ['start_image_to_3d', 'import_robot'];
+export const DEFAULT_EXPOSED_TOOLS = MCP_TOOL_NAMES.filter(
+  (name) => !OPT_IN_MCP_TOOLS.includes(name),
+);
 export const MCP_TOOL_SUMMARIES: Record<McpToolName, string> = {
   get_scene: 'Read the scene, node names, live poses, and revision.',
   render_camera: 'See an image from a scene camera or a free view, as recordings capture it.',
@@ -427,12 +484,15 @@ export const MCP_TOOL_SUMMARIES: Record<McpToolName, string> = {
   set_object_physics: 'Give an object its real-world size, mass, and friction.',
   set_home_pose: "Set the robot's reset pose, for example from a recording's first frame.",
   save_scene: 'Save the scene to the project.',
-  list_robots: 'Browse the robot catalog.',
+  list_robots: 'Browse the robot catalog, including imported USD and MJCF robots.',
   add_table: 'Add a fixed four-legged table.',
   detect_table: 'Find table tops in a scanned room and propose collision tables.',
   add_scan_table: 'Add a hidden collision table over a scanned table top.',
   clean_splat: 'Crop the scanned room and hide faint or floating Gaussians.',
-  add_robot: 'Add a catalog robot.',
+  add_robot: 'Add a catalog robot, including imported ones, at a position and heading.',
+  list_shared_robots: 'List USD or MJCF robot ZIPs shared with the agent for import.',
+  import_robot: 'Convert a shared USD or MJCF robot ZIP into a catalog robot.',
+  get_robot_import_job: 'Check robot import progress and the resulting robot.',
   list_assets: 'Browse library objects, including image-to-3D objects.',
   add_asset: 'Add a library object to the scene.',
   list_images: 'List images shared with the agent for image-to-3D.',
@@ -526,13 +586,7 @@ export const commandSchema = z.discriminatedUnion('tool', [
   z.object({ tool: z.literal('get_scene'), input: z.object({}) }),
   z.object({ tool: z.literal('render_camera'), input: renderCameraInputSchema }),
   z.object({ tool: z.literal('check_scene'), input: checkSceneInputSchema }),
-  z.object({
-    tool: z.literal('list_robots'),
-    input: z.object({
-      page: z.number().int().min(1).default(1),
-      search: z.string().max(100).default(''),
-    }),
-  }),
+  z.object({ tool: z.literal('list_robots'), input: listRobotsInputSchema }),
   z.object({ tool: z.literal('apply_scene_operations'), input: editInputSchema }),
   z.object({ tool: z.literal('place_object'), input: placeObjectInputSchema }),
   z.object({ tool: z.literal('set_object_physics'), input: objectPhysicsInputSchema }),

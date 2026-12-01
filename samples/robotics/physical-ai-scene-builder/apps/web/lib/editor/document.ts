@@ -1122,11 +1122,19 @@ const ROBOT_REFERENCE_ATTRIBUTES = new Set([
   'geom1',
   'geom2',
   'joint',
+  'joint1',
+  'joint2',
+  'jointinparent',
   'material',
   'mesh',
   'site',
   'site1',
   'site2',
+  'cranksite',
+  'slidersite',
+  'refsite',
+  'sidesite',
+  'target',
   'tendon',
   'texture',
   'objname',
@@ -1172,6 +1180,7 @@ function scaleRobotAngularAttributes(element: Element, scale: number): void {
   if (element.tagName === 'joint' && element.getAttribute('type') !== 'slide') {
     scaleAttribute(element, 'range', scale);
     scaleAttribute(element, 'ref', scale);
+    scaleAttribute(element, 'springref', scale);
   }
   scaleAttribute(element, 'euler', scale);
   scaleAttribute(element, 'axisangle', scale, 3);
@@ -1241,7 +1250,8 @@ function transformRobotElement(
   meshFiles: ReadonlyMap<string, string>,
 ): boolean {
   const originalFile = element.getAttribute('file');
-  if (element.tagName === 'mesh') {
+  // A <mesh> inside a <default> class sets mesh defaults; it names no file.
+  if (element.tagName === 'mesh' && !element.closest('default')) {
     if (!originalFile) return false;
     const originalName = element.getAttribute('name') ?? robotFileStem(originalFile);
     const meshName = meshes.get(originalName);
@@ -1335,9 +1345,7 @@ export function insertRobotModel(
   const robotTendon = directChildren(robotRoot, 'tendon')[0];
   const robotSensor = directChildren(robotRoot, 'sensor')[0];
   const robotCustom = directChildren(robotRoot, 'custom')[0];
-  if (!robotWorldbody || !robotAsset || !robotActuator || !robotDefaults.length) {
-    return null;
-  }
+  if (!robotWorldbody) return null;
 
   const sourceAngle = compilerAngleFor(robotRoot);
   const destinationAngle = compilerAngleFor(document.documentElement);
@@ -1372,63 +1380,68 @@ export function insertRobotModel(
       if (value) classes.set(value, `${prefix}__${value}`);
     }
   }
-  for (const mesh of robotAsset.querySelectorAll(':scope > mesh')) {
+  for (const mesh of robotAsset?.querySelectorAll(':scope > mesh') ?? []) {
     const file = mesh.getAttribute('file');
     if (!file) return null;
     const name = mesh.getAttribute('name') ?? robotFileStem(file);
     if (meshes.has(name)) return null;
     meshes.set(name, `${prefix}__${name}`);
   }
-  if (!meshes.size) return null;
 
-  const destinationAsset =
-    directChildren(document.documentElement, 'asset')[0] ??
-    document.documentElement.appendChild(document.createElement('asset'));
-  if (
-    !appendRobotSectionChildren(
-      destinationAsset,
-      robotAsset,
-      prefix,
-      names,
-      classes,
-      meshes,
-      placement.meshFiles,
-    )
-  ) {
-    return null;
+  if (robotAsset) {
+    const destinationAsset =
+      directChildren(document.documentElement, 'asset')[0] ??
+      document.documentElement.appendChild(document.createElement('asset'));
+    if (
+      !appendRobotSectionChildren(
+        destinationAsset,
+        robotAsset,
+        prefix,
+        names,
+        classes,
+        meshes,
+        placement.meshFiles,
+      )
+    ) {
+      return null;
+    }
   }
   // <default> can only appear once at the top level; merge the robot's namespaced classes into
   // the destination's existing default section instead of appending a second one.
-  const destinationDefault =
-    directChildren(document.documentElement, 'default')[0] ??
-    document.documentElement.appendChild(document.createElement('default'));
-  for (const robotDefault of robotDefaults) {
-    const clone = robotDefault.cloneNode(true) as Element;
-    scaleRobotAngularAttributes(clone, robotAngleScale);
-    if (!transformRobotElement(clone, prefix, names, classes, meshes, placement.meshFiles)) {
-      return null;
+  if (robotDefaults.length) {
+    const destinationDefault =
+      directChildren(document.documentElement, 'default')[0] ??
+      document.documentElement.appendChild(document.createElement('default'));
+    for (const robotDefault of robotDefaults) {
+      const clone = robotDefault.cloneNode(true) as Element;
+      scaleRobotAngularAttributes(clone, robotAngleScale);
+      if (!transformRobotElement(clone, prefix, names, classes, meshes, placement.meshFiles)) {
+        return null;
+      }
+      for (const nestedDefault of [...clone.children]) destinationDefault.append(nestedDefault);
     }
-    for (const nestedDefault of [...clone.children]) destinationDefault.append(nestedDefault);
   }
 
-  const destinationActuator =
-    directChildren(document.documentElement, 'actuator')[0] ??
-    document.documentElement.appendChild(document.createElement('actuator'));
-  for (const actuator of [...robotActuator.children]) {
-    scaleRobotAngularAttributes(actuator, robotAngleScale);
-  }
-  if (
-    !appendRobotSectionChildren(
-      destinationActuator,
-      robotActuator,
-      prefix,
-      names,
-      classes,
-      meshes,
-      placement.meshFiles,
-    )
-  ) {
-    return null;
+  if (robotActuator) {
+    const destinationActuator =
+      directChildren(document.documentElement, 'actuator')[0] ??
+      document.documentElement.appendChild(document.createElement('actuator'));
+    for (const actuator of [...robotActuator.children]) {
+      scaleRobotAngularAttributes(actuator, robotAngleScale);
+    }
+    if (
+      !appendRobotSectionChildren(
+        destinationActuator,
+        robotActuator,
+        prefix,
+        names,
+        classes,
+        meshes,
+        placement.meshFiles,
+      )
+    ) {
+      return null;
+    }
   }
 
   for (const [sectionName, source] of [
@@ -1467,8 +1480,23 @@ export function insertRobotModel(
       return null;
     }
     clone.setAttribute('name', bodyName);
-    clone.setAttribute('pos', numberList(placement.position));
-    clone.setAttribute('quat', numberList(placement.rotation));
+    // The authored pose is the robot's rest pose relative to its placement, for example the
+    // height that puts its feet on the ground.
+    const authoredPosition = numbers(clone.getAttribute('pos'), [0, 0, 0]);
+    const authoredRotation = numbers(clone.getAttribute('quat'), [1, 0, 0, 0]);
+    const lift = rotateByQuaternion(placement.rotation, authoredPosition);
+    clone.setAttribute(
+      'pos',
+      numberList([
+        placement.position[0] + lift[0],
+        placement.position[1] + lift[1],
+        placement.position[2] + lift[2],
+      ]),
+    );
+    clone.setAttribute(
+      'quat',
+      numberList(multiplyQuaternions(placement.rotation, authoredRotation)),
+    );
     worldbody.append(clone);
     return { xml: serialize(document), bodyName, instancePrefix: prefix };
   }
@@ -1526,7 +1554,7 @@ export function deleteRobotInstance(xml: string, node: SceneNode): string | null
       child.remove();
     }
   }
-  for (const sectionName of ['contact', 'tendon', 'sensor', 'custom']) {
+  for (const sectionName of ['equality', 'contact', 'tendon', 'sensor', 'custom']) {
     const section = directChildren(document.documentElement, sectionName)[0];
     for (const child of section ? [...section.children] : []) {
       if (
@@ -2293,6 +2321,30 @@ function numbers(value: string | null, fallback: readonly number[]): number[] {
   return parsed.length === fallback.length && parsed.every(Number.isFinite)
     ? parsed
     : [...fallback];
+}
+
+/** Hamilton product of two (w, x, y, z) quaternions: `a` applied after `b`. */
+function multiplyQuaternions(
+  a: readonly number[],
+  b: readonly number[],
+): [number, number, number, number] {
+  return [
+    a[0] * b[0] - a[1] * b[1] - a[2] * b[2] - a[3] * b[3],
+    a[0] * b[1] + a[1] * b[0] + a[2] * b[3] - a[3] * b[2],
+    a[0] * b[2] - a[1] * b[3] + a[2] * b[0] + a[3] * b[1],
+    a[0] * b[3] + a[1] * b[2] - a[2] * b[1] + a[3] * b[0],
+  ];
+}
+
+function rotateByQuaternion(
+  quaternion: readonly number[],
+  vector: readonly number[],
+): [number, number, number] {
+  const [, x, y, z] = multiplyQuaternions(
+    multiplyQuaternions(quaternion, [0, vector[0], vector[1], vector[2]]),
+    [quaternion[0], -quaternion[1], -quaternion[2], -quaternion[3]],
+  );
+  return [x, y, z];
 }
 
 /** Geoms that take part in contacts (the MJCF default), as opposed to visual-only copies. */

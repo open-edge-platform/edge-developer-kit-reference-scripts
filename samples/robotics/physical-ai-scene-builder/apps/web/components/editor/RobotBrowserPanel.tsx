@@ -3,31 +3,59 @@
 
 'use client';
 
-import { useInfiniteQuery, useMutation } from '@tanstack/react-query';
-import { Bot, Plus, Search } from 'lucide-react';
+import { useInfiniteQuery, useMutation, useQueryClient } from '@tanstack/react-query';
+import { Bot, FileUp, Plus, Search, Trash2 } from 'lucide-react';
 import { useDeferredValue, useState } from 'react';
 import { Button, Panel, PanelBody, PanelHeader } from '@mujoco-studio/ui';
 
-import { listRobots, type RobotSummary } from '@/lib/scenes/api';
+import { deleteRobot, listRobots, type RobotSummary } from '@/lib/scenes/api';
+import type { RobotImportResult } from '@/lib/scenes/robotImportApi';
+import { RobotUploadDialog } from './RobotUploadDialog';
 
-const ROBOT_TAGS = ['all', 'so101', 'desktop-arm', 'fixed-base'] as const;
+const ROBOT_TAGS = [
+  'all',
+  'so101',
+  'desktop-arm',
+  'fixed-base',
+  'floating-base',
+  'imported',
+] as const;
 type RobotTag = (typeof ROBOT_TAGS)[number];
 
 export function RobotBrowserPanel({
+  projectId,
   onAddToScene,
 }: {
-  onAddToScene: (robot: RobotSummary) => Promise<void>;
+  projectId?: number;
+  onAddToScene: (robot: RobotSummary) => Promise<unknown>;
 }) {
+  const queryClient = useQueryClient();
   const [search, setSearch] = useState('');
   const [tag, setTag] = useState<RobotTag>('all');
+  const [uploadOpen, setUploadOpen] = useState(false);
+  const [imported, setImported] = useState<RobotImportResult | null>(null);
   const deferredSearch = useDeferredValue(search.trim());
   const addToScene = useMutation({
     mutationFn: (robot: RobotSummary) => onAddToScene(robot),
   });
+  const refreshRobots = () =>
+    Promise.all([
+      queryClient.invalidateQueries({ queryKey: ['robots'] }),
+      queryClient.invalidateQueries({ queryKey: ['robot-mesh-ids'] }),
+    ]);
+  const removeRobot = useMutation({
+    mutationFn: (robot: RobotSummary) => deleteRobot(robot.id),
+    onSuccess: refreshRobots,
+  });
   const robots = useInfiniteQuery({
-    queryKey: ['robots', deferredSearch, tag],
+    queryKey: ['robots', deferredSearch, tag, projectId],
     queryFn: ({ pageParam }) =>
-      listRobots({ page: pageParam, search: deferredSearch, tag: tag === 'all' ? '' : tag }),
+      listRobots({
+        page: pageParam,
+        search: deferredSearch,
+        tag: tag === 'all' ? '' : tag,
+        projectId,
+      }),
     initialPageParam: 1,
     getNextPageParam: (lastPage) => (lastPage.hasNextPage ? lastPage.nextPage : undefined),
     retry: false,
@@ -38,7 +66,33 @@ export function RobotBrowserPanel({
     <Panel className="min-h-0 w-72 flex-1 shrink-0 border-r border-border">
       <PanelHeader title="Robots" />
       <PanelBody className="p-3">
-        <div className="space-y-3">
+        <div className="space-y-2">
+          <Button
+            type="button"
+            variant="primary"
+            className="w-full"
+            disabled={projectId === undefined}
+            title={projectId === undefined ? 'Open a project to upload a robot.' : undefined}
+            onClick={() => {
+              setImported(null);
+              setUploadOpen(true);
+            }}
+          >
+            <FileUp />
+            Upload robot
+          </Button>
+          {imported && (
+            <div role="status" className="space-y-1 text-[11px] text-muted-foreground">
+              <p>
+                Imported {imported.robot.name}: {imported.summary.bodies} bodies,{' '}
+                {imported.summary.joints} joints, {imported.summary.actuators} actuators.
+              </p>
+              {imported.warnings.map((warning) => (
+                <p key={warning}>{warning}</p>
+              ))}
+            </div>
+          )}
+
           <div className="relative">
             <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted" />
             <input
@@ -86,6 +140,23 @@ export function RobotBrowserPanel({
                     {robot.manufacturer ?? 'Unknown manufacturer'}
                   </p>
                 </div>
+                {robot.projectId !== null && (
+                  <Button
+                    size="icon"
+                    variant="ghost"
+                    className="size-7"
+                    title="Delete robot"
+                    aria-label={`Delete ${robot.name}`}
+                    disabled={removeRobot.isPending}
+                    onClick={() => {
+                      if (window.confirm(`Delete ${robot.name} from this project?`)) {
+                        removeRobot.mutate(robot);
+                      }
+                    }}
+                  >
+                    <Trash2 className="text-danger" />
+                  </Button>
+                )}
               </div>
               {robot.tags.length > 0 && (
                 <div className="mt-3 flex flex-wrap gap-1">
@@ -116,6 +187,9 @@ export function RobotBrowserPanel({
               {addToScene.isError && addToScene.variables?.id === robot.id && (
                 <p className="mt-2 text-[11px] text-danger">{addToScene.error.message}</p>
               )}
+              {removeRobot.isError && removeRobot.variables?.id === robot.id && (
+                <p className="mt-2 text-[11px] text-danger">{removeRobot.error.message}</p>
+              )}
             </article>
           ))}
           {robots.hasNextPage && (
@@ -129,6 +203,16 @@ export function RobotBrowserPanel({
           )}
         </div>
       </PanelBody>
+      {uploadOpen && projectId !== undefined && (
+        <RobotUploadDialog
+          projectId={projectId}
+          onClose={() => setUploadOpen(false)}
+          onImported={async (result) => {
+            setImported(result);
+            await refreshRobots();
+          }}
+        />
+      )}
     </Panel>
   );
 }

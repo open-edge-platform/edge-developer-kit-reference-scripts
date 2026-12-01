@@ -60,10 +60,13 @@ tell the user rather than silently moving it.
 
 ## 3. Add the robot
 
-`list_robots` (search the model, for example `SO`), then `add_robot`. Read `get_scene` for the new
-namespaced root body (`robot_N__root`) and set it on the table with `place_object` (`on` the
-table with an `offset`, or `at` a world X, Y, and `yaw` for its heading): `add_robot` puts it at
-the floor. With an identity orientation the SO-101 faces world +X, and in its default
+`list_robots` (search the model, for example `SO`), then `add_robot`. If the user shared a USD or
+MJCF robot ZIP (`list_shared_robots`) and the robot is not listed yet, run `import_robot`, poll
+`get_robot_import_job` until it succeeds (read its warnings), and use its robot `id`. `add_robot`
+accepts a `position` and `yaw`, so a robot can go straight onto the table. Read `get_scene` for the
+new namespaced root body (`robot_N__root`) and set it on the table with `place_object` (`on` the
+table with an `offset`, or `at` a world X, Y, and `yaw` for its heading): without a `position`,
+`add_robot` puts it at the floor. With an identity orientation the SO-101 faces world +X, and in its default
 pose the upper arm points up and the forearm forward. Check the heading with a free top view:
 `render_camera` with `view` `{position: [x, y, top + 1.2], target: [x, y, top]}`.
 

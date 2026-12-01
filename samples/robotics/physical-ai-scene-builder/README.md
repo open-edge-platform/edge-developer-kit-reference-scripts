@@ -13,18 +13,19 @@ entirely on your machine; no account or cloud service is needed.
 
 ## What You Can Do
 
-| Workspace    | Capability                                                                                                                                        |
-| ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Build**    | Author scenes with the calibrated SO-101 arm, unit- and axis-calibrated objects, cameras, and lights                                             |
-|              | Let an AI agent author the open scene through MCP (objects, furniture, robots, cameras, lights; saved with MuJoCo validation)                    |
-|              | Create objects from an image (experimental TRELLIS.2, optional Intel® XPU service; [setup](services/README.md)) or convert textured OBJ + MTL     |
-|              | Upload a Gaussian-splat scan (PLY or SPZ) as a backdrop with camera-hidden support tables (native scan images need an Intel® GPU)                |
-| **Generate** | Randomize object poses, record SO-101 demonstrations, and download a raw dataset with training launchers                                         |
+| Workspace    | Capability                                                                                                                                                                                              |
+| ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Build**    | Author scenes with the calibrated SO-101 arm, unit- and axis-calibrated objects, cameras, and lights                                                                                                    |
+|              | Import USD or MJCF robots from a ZIP (for example Isaac Sim\* exports or MuJoCo Menagerie\* models) into a project's Robots, with meshes and textures kept                                              |
+|              | Let an AI agent author the open scene through MCP (objects, furniture, robots, cameras, lights; saved with MuJoCo validation)                                                                           |
+|              | Create objects from an image (experimental TRELLIS.2, optional Intel® XPU service; [setup](services/README.md)) or convert textured OBJ + MTL                                                           |
+|              | Upload a Gaussian-splat scan (PLY or SPZ) as a backdrop with camera-hidden support tables (native scan images need an Intel® GPU)                                                                       |
+| **Generate** | Randomize object poses, record SO-101 demonstrations, and download a raw dataset with training launchers                                                                                                |
 | **Evaluate** | From **Simulate** (**Driver: External app** + **Task** card), score ACT or Pi0.5 checkpoints (LeRobot\* or Physical AI OpenVINO\*) on seeded pick-and-place episodes, with success rate and run records |
-|              | Run policies in your own Python process; add `--local --num-envs 4` to evaluate several seeds in parallel                                       |
-| **Simulate** | Play, pause, reset, change speed, and set actuator targets in the browser                                                                        |
-|              | Drive the scene from an external app with the Python\* SDK and score pick-and-place policies with the **Task** card                              |
-|              | Expose the SO-101 as a virtual follower serial port (`/dev/ttyACMn`) and scene cameras as webcams (`/dev/videoN`) to Physical AI Studio          |
+|              | Run policies in your own Python process; add `--local --num-envs 4` to evaluate several seeds in parallel                                                                                               |
+| **Simulate** | Play, pause, reset, change speed, and set actuator targets in the browser                                                                                                                               |
+|              | Drive the scene from an external app with the Python\* SDK and score pick-and-place policies with the **Task** card                                                                                     |
+|              | Expose the SO-101 as a virtual follower serial port (`/dev/ttyACMn`) and scene cameras as webcams (`/dev/videoN`) to Physical AI Studio                                                                 |
 
 > The virtual SO-101 port is a pseudo-terminal linked as `/dev/ttyACMn`, not a real USB device.
 > Tools that open the port by path work; tools that discover devices by USB vendor/product ID
@@ -147,13 +148,13 @@ The app has no user authentication. Expose it only to trusted networks. PostgreS
 
 ## References
 
-| Document                                              | Contents                                         |
-| ----------------------------------------------------- | ------------------------------------------------ |
-| [Release notes](docs/RELEASE-NOTES.md)                | Changes per release and expected results         |
-| [Features](docs/FEATURES.md)                          | Main capabilities and workflow                   |
-| [Development guide](docs/DEV.md)                      | Setup and configuration                          |
+| Document                                                                  | Contents                                    |
+| ------------------------------------------------------------------------- | ------------------------------------------- |
+| [Release notes](docs/RELEASE-NOTES.md)                                    | Changes per release and expected results    |
+| [Features](docs/FEATURES.md)                                              | Main capabilities and workflow              |
+| [Development guide](docs/DEV.md)                                          | Setup and configuration                     |
 | [Python control examples](integrations/python/examples/control-README.md) | Connect a Python client and control a scene |
-| [ROS 2 bridge](integrations/ros2/README.md)           | Optional ROS control and RViz\* setup            |
-| [Image-to-3D services](services/README.md)            | TRELLIS.2 and glb2obj setup                      |
+| [ROS 2 bridge](integrations/ros2/README.md)                               | Optional ROS control and RViz\* setup       |
+| [Image-to-3D services](services/README.md)                                | TRELLIS.2 and glb2obj setup                 |
 
 \*Other names and brands may be claimed as the property of others.

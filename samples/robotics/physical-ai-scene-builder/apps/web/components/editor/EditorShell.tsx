@@ -25,6 +25,7 @@ import * as THREE from 'three';
 import { InspectorPanel } from './InspectorPanel';
 import { McpPanel } from './McpPanel';
 import { mcpAssetSummary } from '@/lib/mcp/assetSummary';
+import { mcpRobotSummary } from '@/lib/mcp/robotSummary';
 import {
   cachedRemovedSplatIndices,
   cropAroundTables,
@@ -369,20 +370,23 @@ function validateHomePose(
   return null;
 }
 
+/** The mesh and texture files a robot's MJCF reads; each must map to one stored asset. */
 function robotMeshSourceFiles(mjcf: string): string[] {
   const document = new DOMParser().parseFromString(mjcf, 'application/xml');
   if (document.querySelector('parsererror')) throw new Error('This robot has invalid MJCF.');
-  const files = [...document.querySelectorAll(':scope > asset > mesh')].map((mesh) => {
-    const file = mesh
-      .getAttribute('file')
-      ?.replaceAll('\\', '/')
-      .replace(/^assets\//, '');
-    if (!file || file.includes('/') || file.includes('..')) {
-      throw new Error('This robot contains an unsafe mesh path.');
-    }
-    return file;
-  });
-  if (!files.length || new Set(files).size !== files.length) {
+  const files = [...document.querySelectorAll(':scope > asset > :is(mesh, texture[file])')].map(
+    (element) => {
+      const file = element
+        .getAttribute('file')
+        ?.replaceAll('\\', '/')
+        .replace(/^assets\//, '');
+      if (!file || file.includes('/') || file.includes('..')) {
+        throw new Error('This robot contains an unsafe mesh path.');
+      }
+      return file;
+    },
+  );
+  if (new Set(files).size !== files.length) {
     throw new Error('This robot does not have a valid mesh manifest.');
   }
   return files;
@@ -2700,11 +2704,13 @@ export function EditorShell({
   );
 
   const addRobotToScene = useCallback(
-    async (robot: RobotSummary, assertCurrent?: () => void) => {
+    async (
+      robot: RobotSummary,
+      assertCurrent?: () => void,
+      pose?: { position?: readonly [number, number, number]; yaw?: number },
+    ): Promise<string> => {
       if (status !== 'ready') throw new Error('Wait for the MuJoCo runtime to finish loading.');
-      if (!robot.mjcf || !robot.meshes.length) {
-        throw new Error('This robot is missing its MJCF or source meshes.');
-      }
+      if (!robot.mjcf) throw new Error('This robot is missing its MJCF.');
 
       const sourceFiles = robotMeshSourceFiles(robot.mjcf);
       const meshFiles = new Map<string, string>();
@@ -2720,7 +2726,7 @@ export function EditorShell({
         }
 
         const filename = mesh.filename;
-        const runtimePath = `assets/${mesh.id}/${sanitizedRuntimeFilename(filename)}`;
+        const runtimePath = `${runtimeAssetDirectory(filename)}/${mesh.id}/${sanitizedRuntimeFilename(filename)}`;
         meshFiles.set(sourceFile, runtimePath);
         return { sourceFile, mesh, filename, runtimePath };
       });
@@ -2754,21 +2760,24 @@ export function EditorShell({
       stageFiles(runtimeFiles);
       // Stand the robot on the first splat table when there is one, else at the origin.
       const [table] = simulationSplatTables(getSimulation());
-      const position: readonly [number, number, number] = table
-        ? [table.center[0], table.center[1], table.top]
-        : [0, 0, 0];
+      const position: readonly [number, number, number] =
+        pose?.position ?? (table ? [table.center[0], table.center[1], table.top] : [0, 0, 0]);
+      const halfYaw = ((pose?.yaw ?? 0) * Math.PI) / 360;
       const placement: RobotPlacement = {
         robotId: String(robot.id),
         name: robot.name,
         mjcf: robot.mjcf,
         meshFiles,
         position,
-        rotation: [1, 0, 0, 0],
+        rotation: [Math.cos(halfYaw), 0, 0, Math.sin(halfYaw)],
       };
       const insertion = insertRobotModel(xml, placement);
       if (!insertion) throw new Error('Could not namespace this robot for the current scene.');
       if (!applyCompiledXml(insertion.xml, sceneName, 'incremental')) {
-        throw new Error('MuJoCo rejected this robot in the current scene.');
+        const detail = getLastLoadError();
+        throw new Error(
+          `MuJoCo rejected this robot in the current scene${detail ? `: ${detail}` : '.'}`,
+        );
       }
 
       pause();
@@ -2776,12 +2785,32 @@ export function EditorShell({
         stagedRuntimeFiles.current.set(runtimeFile.path, runtimeFile);
       }
       setGenerationRuntimeFiles([...stagedRuntimeFiles.current.values()]);
+      // The viewport resolves texture URLs from this map, so the robot's textures join it now.
+      const stagedFiles = [...stagedRuntimeFiles.current.values()];
+      runtimeTextureUrls.current.sync(stagedFiles);
+      setTextureUrlsByMaterial((current) => ({
+        ...current,
+        ...extractTextureUrlsFromMjcf(insertion.xml, stagedFiles, initialAssets ?? [], (path) =>
+          runtimeTextureUrls.current.get(path),
+        ),
+      }));
       setSaveError(null);
       pendingPlacedNode.current = { kind: 'body', name: insertion.bodyName };
       setRightPanel('inspector');
       setLeftPanel('scene');
+      return insertion.bodyName;
     },
-    [applyCompiledXml, getSimulation, pause, sceneName, stageFiles, status, xml],
+    [
+      applyCompiledXml,
+      getLastLoadError,
+      getSimulation,
+      initialAssets,
+      pause,
+      sceneName,
+      stageFiles,
+      status,
+      xml,
+    ],
   );
 
   useEffect(() => {
@@ -3029,15 +3058,19 @@ export function EditorShell({
       return detectTables(simulation, command.input);
     }
     if (command.tool === 'list_robots') {
-      const result = await listRobots(command.input);
+      const { page, search, format } = command.input;
+      const result = await listRobots({
+        page,
+        search,
+        projectId,
+        tag: format === 'usd' || format === 'mjcf' ? format : '',
+      });
       return {
         ...result,
-        docs: result.docs.map(({ id, name, description, manufacturer }) => ({
-          id,
-          name,
-          description,
-          manufacturer,
-        })),
+        // Built-in robots are few, so filtering a page leaves at most a short page.
+        docs: result.docs
+          .filter((robot) => format !== 'built-in' || robot.projectId === null)
+          .map(mcpRobotSummary),
       };
     }
     if (command.tool === 'list_assets') {
@@ -3304,10 +3337,12 @@ export function EditorShell({
     if (command.tool === 'add_robot') {
       const robot = await getRobot(command.input.robotId);
       assertCurrent();
-      await addRobotToScene(robot, assertCurrent);
+      const { position, yaw } = command.input;
+      const bodyName = await addRobotToScene(robot, assertCurrent, { position, yaw });
       return {
         compiled: true,
         saved: false,
+        bodyName,
         message: 'Robot added. Call get_scene to inspect its names and position.',
       };
     }
@@ -3351,6 +3386,7 @@ export function EditorShell({
           <McpPanel
             key={activeSceneId ?? 'new'}
             onCommand={handleMcpCommand}
+            projectId={projectId}
             unavailableReason={
               !activeSceneId
                 ? 'Save this new scene once before enabling MCP. The agent can then build and save its contents.'
@@ -3582,7 +3618,7 @@ export function EditorShell({
           {leftPanel === 'scene' ? (
             <SceneTree onDocumentChange={applyDocument} />
           ) : leftPanel === 'robots' ? (
-            <RobotBrowserPanel onAddToScene={addRobotToScene} />
+            <RobotBrowserPanel projectId={projectId} onAddToScene={addRobotToScene} />
           ) : leftPanel === 'splat' ? (
             <SplatBrowserPanel
               onFileSelected={handleSplatFileSelected}

@@ -22,6 +22,7 @@ import {
   type PendingCommand,
 } from '@/lib/mcp/contracts';
 import type { ImageJobSummary, SharedImageSummary } from '@/lib/mcp/imageJobs';
+import type { RobotImportJobSummary, SharedRobotSummary } from '@/lib/mcp/robotImports';
 import type { SharedDatasetSummary } from '@/lib/mcp/datasets';
 import { URL_CHARS } from '@/lib/http/urlChars';
 
@@ -46,9 +47,12 @@ interface Connection {
 
 export function McpPanel({
   onCommand,
+  projectId,
   unavailableReason,
 }: {
   onCommand: (command: EditorCommand, assertConnected: () => void) => Promise<unknown>;
+  /** Where agent-imported robots are saved. */
+  projectId?: number;
   unavailableReason?: string;
 }) {
   const [open, setOpen] = useState(false);
@@ -67,10 +71,15 @@ export function McpPanel({
   const [jobs, setJobs] = useState<ImageJobSummary[]>([]);
   const [datasets, setDatasets] = useState<SharedDatasetSummary[]>([]);
   const [datasetImporting, setDatasetImporting] = useState<string | null>(null);
+  const [robots, setRobots] = useState<SharedRobotSummary[]>([]);
+  const [robotJobs, setRobotJobs] = useState<RobotImportJobSummary[]>([]);
+  const [robotSharing, setRobotSharing] = useState<string | null>(null);
   const queryClient = useQueryClient();
   const imageInputRef = useRef<HTMLInputElement>(null);
   const datasetInputRef = useRef<HTMLInputElement>(null);
+  const robotInputRef = useRef<HTMLInputElement>(null);
   const finishedJobsRef = useRef(new Set<string>());
+  const finishedRobotJobsRef = useRef(new Set<string>());
   const connectionRef = useRef<Connection | null>(null);
   const revokeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -190,6 +199,46 @@ export function McpPanel({
     else setError('Could not remove the dataset.');
   }
 
+  async function shareRobot(file: File) {
+    const current = connectionRef.current;
+    if (!current) return;
+    setRobotSharing(file.name);
+    try {
+      const response = await fetch('/api/mcp/editor/robots', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${current.editorToken}`,
+          'Content-Type': 'application/zip',
+          'X-Robot-Name': encodeURIComponent(file.name),
+        },
+        body: file,
+      });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error ?? 'Could not share the robot.');
+      setRobots((shared) => [...shared.filter((robot) => robot.id !== result.id), result]);
+      setError(null);
+    } catch (error) {
+      setError(error instanceof Error ? error.message : 'Could not share the robot.');
+    } finally {
+      setRobotSharing(null);
+    }
+  }
+
+  async function removeRobot(id: string) {
+    const current = connectionRef.current;
+    if (!current) return;
+    const response = await fetch('/api/mcp/editor/robots', {
+      method: 'DELETE',
+      headers: {
+        Authorization: `Bearer ${current.editorToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ id }),
+    });
+    if (response.ok) setRobots((shared) => shared.filter((robot) => robot.id !== id));
+    else setError('Could not remove the robot.');
+  }
+
   async function enable() {
     setTransition('Connecting');
     setBusy(true);
@@ -198,7 +247,7 @@ export function McpPanel({
       const response = await fetch('/api/mcp/editor', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ tools: exposedTools }),
+        body: JSON.stringify({ tools: exposedTools, projectId: projectId ?? null }),
       });
       const body = await response.json();
       if (!response.ok) throw new Error(body.error ?? 'Could not enable MCP.');
@@ -222,6 +271,8 @@ export function McpPanel({
     setImages([]);
     setJobs([]);
     setDatasets([]);
+    setRobots([]);
+    setRobotJobs([]);
     if (!current) return;
     setTransition('Stopping');
     setBusy(true);
@@ -298,6 +349,18 @@ export function McpPanel({
         );
         for (const job of saved) finishedJobsRef.current.add(job.id);
         if (saved.length) queryClient.invalidateQueries({ queryKey: ['assets'] });
+        setRobots(body.robots ?? []);
+        const polledRobotJobs: RobotImportJobSummary[] = body.robotJobs ?? [];
+        setRobotJobs(polledRobotJobs);
+        // Show agent-imported robots in the Robot Browser without a manual refresh.
+        const importedRobots = polledRobotJobs.filter(
+          (job) => job.status === 'succeeded' && !finishedRobotJobsRef.current.has(job.id),
+        );
+        for (const job of importedRobots) finishedRobotJobsRef.current.add(job.id);
+        if (importedRobots.length) {
+          queryClient.invalidateQueries({ queryKey: ['robots'] });
+          queryClient.invalidateQueries({ queryKey: ['robot-mesh-ids'] });
+        }
         const pending: PendingCommand | null = body.command;
         if (pending) {
           const deadline = pollStartedAt + pending.remainingMs;
@@ -634,6 +697,91 @@ export function McpPanel({
                   </ul>
                 )}
               </section>
+              {exposedTools.includes('import_robot') && (
+                <section aria-label="Robots for agent" className="space-y-2">
+                  <div className="flex items-center justify-between text-muted">
+                    <span title="A USD or MJCF robot as a ZIP. The agent converts it into a robot of this project and adds it to the scene.">
+                      Robot import (USD or MJCF zip)
+                    </span>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      className="h-6 text-[11px]"
+                      disabled={!projectId || robots.length >= 2 || Boolean(robotSharing)}
+                      title={
+                        projectId ? undefined : 'Open a scene from a project to import robots.'
+                      }
+                      onClick={() => robotInputRef.current?.click()}
+                    >
+                      <FolderUp />
+                      Share robot ZIP
+                    </Button>
+                  </div>
+                  <input
+                    ref={robotInputRef}
+                    type="file"
+                    aria-label="Robot ZIP to share with the agent"
+                    accept=".zip,application/zip"
+                    className="hidden"
+                    onChange={(event) => {
+                      const file = event.target.files?.[0];
+                      event.target.value = '';
+                      if (file) shareRobot(file);
+                    }}
+                  />
+                  {robotSharing && (
+                    <p role="status" className="text-[11px] text-muted">
+                      Sharing {robotSharing}…
+                    </p>
+                  )}
+                  {robots.length > 0 && (
+                    <ul className="divide-y divide-border rounded border border-border">
+                      {robots.map((robot) => (
+                        <li
+                          key={robot.id}
+                          className="flex items-center justify-between gap-2 px-3 py-1.5"
+                        >
+                          <span className="min-w-0 truncate">
+                            {robot.name}
+                            <span className="text-muted">
+                              {' '}
+                              · {(robot.sizeBytes / 1024 / 1024).toFixed(1)} MB
+                              {robot.source === 'agent' && ' · from agent'}
+                            </span>
+                          </span>
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            className="h-6 px-1"
+                            aria-label={`Remove ${robot.name}`}
+                            onClick={() => void removeRobot(robot.id)}
+                          >
+                            <X />
+                          </Button>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                  {robotJobs.slice(-3).map((job) => (
+                    <p
+                      key={job.id}
+                      role="status"
+                      aria-label={`Robot import job for ${job.fileName}`}
+                      className={cn(
+                        'break-words text-[11px]',
+                        job.status === 'failed' ? 'text-danger' : 'text-muted',
+                      )}
+                    >
+                      {job.fileName}:{' '}
+                      {job.status === 'running'
+                        ? job.stage
+                        : job.status === 'succeeded'
+                          ? `Saved to Robots as ${job.robot?.name}.`
+                          : job.error}
+                    </p>
+                  ))}
+                </section>
+              )}
             </>
           )}
           <fieldset className="rounded border border-border">

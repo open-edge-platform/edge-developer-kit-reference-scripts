@@ -383,6 +383,10 @@ export interface Robot {
   mjcf: string;
   meshes?: (number | Asset)[] | null;
   tags?: string[] | null;
+  /**
+   * Project that owns an imported robot; empty for the built-in robots.
+   */
+  project?: (number | null) | Project;
   updatedAt: string;
   createdAt: string;
 }
@@ -674,6 +678,7 @@ export interface RobotsSelect<T extends boolean = true> {
   mjcf?: T;
   meshes?: T;
   tags?: T;
+  project?: T;
   updatedAt?: T;
   createdAt?: T;
 }
