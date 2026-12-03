@@ -3,6 +3,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # Install ROS 2 Lyrical and the requested local-navigation stack on RHEL 10.
+# Both the physical robot and simulation setups run on any RHEL 10.x release
+# (the physical robot setup also requires x86_64); the script exits on any
+# other OS before making changes.
 #
 # Run as a normal sudo-capable user.  This script deliberately does not run
 # rosdep: every required RPM is listed explicitly below.
@@ -93,13 +96,29 @@ retry() {
   done
 }
 
+# Both the physical robot and simulation setups run on any RHEL 10.x release.
 require_rhel10() {
-  local rhel_major arch
-  require_command rpm
-  rhel_major="$(rpm -E %rhel)"
+  local os_release=/etc/os-release os_id os_version os_name
+  [[ -r "$os_release" ]] \
+    || die "Cannot read $os_release; this script supports only RHEL 10.x."
+
+  # Read os-release in subshells so its variables do not leak into this script.
+  # shellcheck disable=SC1090
+  os_id="$(. "$os_release" && printf '%s' "${ID:-}")"
+  # shellcheck disable=SC1090
+  os_version="$(. "$os_release" && printf '%s' "${VERSION_ID:-}")"
+  # shellcheck disable=SC1090
+  os_name="$(. "$os_release" && printf '%s' "${PRETTY_NAME:-unknown}")"
+
+  [[ "$os_id" == "rhel" && ( "$os_version" == "10" || "$os_version" == 10.* ) ]] \
+    || die "This script supports only RHEL 10.x; detected ${os_name}."
+  log "Detected supported OS: ${os_name}"
+}
+
+require_x86_64() {
+  local arch
   arch="$(uname -m)"
-  [[ "$rhel_major" == "10" ]] || die "This script supports RHEL 10; detected RHEL $rhel_major."
-  [[ "$arch" == "x86_64" ]] || die "This script supports x86_64; detected $arch."
+  [[ "$arch" == "x86_64" ]] || die "The physical robot setup supports x86_64; detected $arch."
 }
 
 enable_repositories() {
@@ -692,6 +711,7 @@ request_reboot() {
 
 main() {
   require_rhel10
+  require_x86_64
   require_command sudo
   TEMP_ROOT="$(mktemp -d /tmp/ros2-lyrical-build.XXXXXX)"
 
@@ -712,5 +732,217 @@ main() {
   add_workspace_to_bashrc
   request_reboot
 }
+
+# ---------------------------------------------------------------------------
+# Simulation-only installation (sim, SLAM, Nav2; no robot drivers or DDS setup).
+# Select non-interactively with INSTALL_MODE=robot or INSTALL_MODE=simulation.
+# Simulation accepts --no-build to skip the colcon build.
+# ---------------------------------------------------------------------------
+INSTALL_MODE="${INSTALL_MODE:-}"
+
+select_install_mode() {
+  local selection
+  case "$INSTALL_MODE" in
+    robot | simulation) return ;;
+    "") ;;
+    *) die "INSTALL_MODE must be 'robot' or 'simulation'; got: $INSTALL_MODE" ;;
+  esac
+
+  printf '\nInstallation target:\n'
+  printf '  1) Physical Unitree A2 robot\n'
+  printf '  2) Simulation only\n'
+  while true; do
+    printf 'Select the installation target [1-2]: '
+    read -r selection || die "No installation target selected."
+    case "$selection" in
+      1) INSTALL_MODE=robot; break ;;
+      2) INSTALL_MODE=simulation; break ;;
+    esac
+  done
+  log "Installation target: $INSTALL_MODE"
+}
+
+# Clones URL at BRANCH into DIR, at the commit pinned for NAME in sources.lock when there is one.
+sim_fetch() {
+  local name=$1 url=$2 branch=$3 dir=$4 commit
+  [[ -d "$dir" ]] && return 0
+  git clone --branch "$branch" "$url" "$dir"
+  commit="$(awk -F'|' -v n="$name" -v u="$url" -v b="$branch" \
+    '$1 == n && $2 == u && $3 == b { print $4 }' "$SOURCE_LOCK_FILE" 2>/dev/null || true)"
+  [[ -z "$commit" ]] || git -C "$dir" checkout --detach "$commit"
+}
+
+sim_cmake_install() {
+  local src=$1
+  shift
+  cmake -S "$src" -B "$src/build" -DCMAKE_BUILD_TYPE=Release "$@"
+  cmake --build "$src/build" --parallel "$(nproc)"
+  sudo cmake --install "$src/build"
+}
+
+sim_enable_repositories() {
+  local ros_release
+  log "Installing base tools, EPEL, CodeReady Builder and the ROS RPM repository"
+  sudo dnf install -y dnf-plugins-core curl
+  rpm -q epel-release >/dev/null 2>&1 \
+    || sudo dnf install -y "https://dl.fedoraproject.org/pub/epel/epel-release-latest-10.noarch.rpm"
+  require_command subscription-manager
+  sudo subscription-manager repos --enable="codeready-builder-for-rhel-10-$(uname -m)-rpms"
+  if ! rpm -q ros2-release >/dev/null 2>&1; then
+    # Follow the release redirect; the GitHub API rate-limits anonymous calls.
+    ros_release="$(curl -fsSLI -o /dev/null -w '%{url_effective}' \
+      https://github.com/ros-infrastructure/ros-apt-source/releases/latest)"
+    ros_release="${ros_release##*/}"
+    sudo dnf install -y \
+      "https://github.com/ros-infrastructure/ros-apt-source/releases/download/${ros_release}/ros2-release-${ros_release}-1.noarch.rpm"
+  fi
+  sudo dnf makecache
+}
+
+sim_install_rpms() {
+  log "Installing ROS 2 ${ROS_DISTRO} and project dependencies"
+  sudo dnf install -y \
+    gcc-c++ make cmake git patch \
+    eigen3-devel \
+    python3-numpy \
+    ros-dev-tools \
+    "ros-${ROS_DISTRO}-desktop" \
+    "ros-${ROS_DISTRO}-rosbag2-cpp" \
+    "ros-${ROS_DISTRO}-rosidl-generator-dds-idl" \
+    "ros-${ROS_DISTRO}-teleop-twist-keyboard" \
+    "ros-${ROS_DISTRO}-xacro"
+
+  log "Installing slam_toolbox and Nav2 build dependencies (no EL10 RPMs; built from source)"
+  sudo dnf install -y \
+    boost-devel tbb-devel suitesparse suitesparse-devel blas-devel lapack-devel \
+    abseil-cpp-devel glog-devel gflags-devel gtest-devel google-benchmark-devel \
+    GraphicsMagick-c++-devel qt6-qtscxml-devel \
+    python3-setuptools python3-mypy python3-pytest python3-pytest-repeat python3-pytest-rerunfailures \
+    "ros-${ROS_DISTRO}-ament-cmake-libraries" \
+    "ros-${ROS_DISTRO}-ament-cmake-export-definitions" \
+    "ros-${ROS_DISTRO}-ament-cmake-test" \
+    "ros-${ROS_DISTRO}-ament-cmake-export-dependencies" \
+    "ros-${ROS_DISTRO}-ament-cmake-export-include-directories" \
+    "ros-${ROS_DISTRO}-ament-cmake-export-libraries" \
+    "ros-${ROS_DISTRO}-ament-cmake-export-link-flags" \
+    "ros-${ROS_DISTRO}-ament-cmake-export-targets" \
+    "ros-${ROS_DISTRO}-ament-cmake-gen-version-h" \
+    "ros-${ROS_DISTRO}-ament-cmake-python" \
+    "ros-${ROS_DISTRO}-ament-cmake-target-dependencies" \
+    "ros-${ROS_DISTRO}-ament-cmake-version" \
+    "ros-${ROS_DISTRO}-ament-cmake-ros-core" \
+    "ros-${ROS_DISTRO}-ament-cmake-google-benchmark" \
+    "ros-${ROS_DISTRO}-ament-cppcheck" \
+    "ros-${ROS_DISTRO}-ament-cpplint" \
+    "ros-${ROS_DISTRO}-ament-flake8" \
+    "ros-${ROS_DISTRO}-ament-lint-cmake" \
+    "ros-${ROS_DISTRO}-ament-pep257" \
+    "ros-${ROS_DISTRO}-ament-uncrustify" \
+    "ros-${ROS_DISTRO}-ament-xmllint" \
+    "ros-${ROS_DISTRO}-ament-mypy" \
+    "ros-${ROS_DISTRO}-rosidl-core-generators" \
+    "ros-${ROS_DISTRO}-angles" \
+    "ros-${ROS_DISTRO}-backward-ros" \
+    "ros-${ROS_DISTRO}-behaviortree-cpp" \
+    "ros-${ROS_DISTRO}-bondcpp" \
+    "ros-${ROS_DISTRO}-cv-bridge" \
+    "ros-${ROS_DISTRO}-diagnostic-updater" \
+    "ros-${ROS_DISTRO}-geographic-msgs" \
+    "ros-${ROS_DISTRO}-nanoflann" \
+    "ros-${ROS_DISTRO}-nlohmann-json-schema-validator-vendor" \
+    "ros-${ROS_DISTRO}-orocos-kdl-vendor" \
+    "ros-${ROS_DISTRO}-rviz-common" \
+    "ros-${ROS_DISTRO}-rviz-default-plugins" \
+    "ros-${ROS_DISTRO}-test-msgs"
+}
+
+# slam_toolbox requires Ceres with SuiteSparse, which Ceres master leaves off by default.
+ceres_has_suitesparse() {
+  grep -qs 'CERES_COMPILED_COMPONENTS.*SuiteSparse' /usr/local/lib*/cmake/Ceres/CeresConfig.cmake
+}
+
+sim_install_native_dependencies() {
+  log "Building Ceres, OMPL and GeographicLib in $TEMP_ROOT when not already installed"
+  if ! ceres_has_suitesparse; then
+    sim_fetch ceres https://github.com/ceres-solver/ceres-solver.git master "$TEMP_ROOT/ceres-solver"
+    git -C "$TEMP_ROOT/ceres-solver" apply "$PATCH_DIR/ceres.patch"
+    sim_cmake_install "$TEMP_ROOT/ceres-solver" -DBUILD_TESTING=OFF -DBUILD_EXAMPLES=OFF \
+      -DBUILD_BENCHMARKS=OFF -DWITH_SUITESPARSE=ON
+    ceres_has_suitesparse \
+      || die "Ceres was built without SuiteSparse; check suitesparse-devel and the Ceres CMake output."
+  fi
+  if ! compgen -G '/usr/local/lib*/libompl.so' >/dev/null; then
+    curl -fL "https://github.com/ompl/ompl/releases/download/${OMPL_VERSION}/ompl-${OMPL_VERSION}.tar.gz" \
+      | tar -xz -C "$TEMP_ROOT"
+    sim_cmake_install "$TEMP_ROOT/ompl-${OMPL_VERSION}" -DBUILD_TESTING=OFF
+  fi
+  if ! compgen -G '/usr/local/lib*/libGeographicLib.so' >/dev/null; then
+    sim_fetch geographiclib https://github.com/geographiclib/geographiclib.git main "$TEMP_ROOT/geographiclib"
+    sim_cmake_install "$TEMP_ROOT/geographiclib"
+  fi
+  printf '/usr/local/lib\n/usr/local/lib64\n' \
+    | sudo tee /etc/ld.so.conf.d/ros2-local-libraries.conf >/dev/null
+  sudo ldconfig
+}
+
+sim_prepare_workspace_sources() {
+  local nav2_dir="$SRC_DIR/navigation2-${NAV2_VERSION}"
+  log "Preparing simulation workspace sources in $SRC_DIR"
+  sim_fetch slam_toolbox https://github.com/SteveMacenski/slam_toolbox.git lyrical "$SRC_DIR/slam_toolbox"
+  sim_fetch robot_localization https://github.com/cra-ros-pkg/robot_localization.git rolling-devel \
+    "$SRC_DIR/robot_localization"
+  if [[ ! -d "$nav2_dir" ]]; then
+    curl -fL "https://github.com/ros-navigation/navigation2/archive/refs/tags/${NAV2_VERSION}.tar.gz" \
+      | tar -xz -C "$SRC_DIR"
+  fi
+  if ! patch -p1 -d "$nav2_dir" --force --reverse --dry-run < "$PATCH_DIR/nav2.patch" >/dev/null; then
+    patch -p1 -d "$nav2_dir" --batch --forward < "$PATCH_DIR/nav2.patch"
+  fi
+}
+
+sim_build_workspace() {
+  log "Building simulation workspace in $WORKSPACE"
+  source_setup_file "/opt/ros/${ROS_DISTRO}/setup.bash"
+  cd "$WORKSPACE"
+  # ydlidar_ros2_driver is only an exec_depend of unitree_a2_ros2 and needs the real-robot SDK.
+  colcon build --symlink-install --packages-up-to unitree_a2_sim \
+    --packages-skip ydlidar_ros2_driver --cmake-args -DBUILD_TESTING=OFF
+}
+
+main_simulation() {
+  local build=1
+  if [[ "${1:-}" == "--no-build" ]]; then
+    build=0
+  fi
+
+  require_rhel10
+  require_command sudo
+  TEMP_ROOT="$(mktemp -d /tmp/ros2-lyrical-sim-build.XXXXXX)"
+
+  sim_enable_repositories
+  sim_install_rpms
+  require_command git
+  sim_install_native_dependencies
+  sim_prepare_workspace_sources
+  if [[ "$build" -eq 1 ]]; then
+    sim_build_workspace
+  fi
+  cleanup_successfully_installed_sources
+
+  cat <<EOF
+
+Done. In every new terminal:
+  source /opt/ros/${ROS_DISTRO}/setup.bash && source ${WORKSPACE}/install/setup.bash
+Then run:
+  ros2 launch unitree_a2_sim sim.launch.py
+Not installed (real robot only): cyclonedds, rmw_cyclonedds, velodyne, ydlidar_ros2_driver, hesai_ros_driver, realsense2_camera.
+EOF
+}
+
+select_install_mode
+if [[ "$INSTALL_MODE" == "simulation" ]]; then
+  main_simulation "$@"
+  exit 0
+fi
 
 main "$@"
