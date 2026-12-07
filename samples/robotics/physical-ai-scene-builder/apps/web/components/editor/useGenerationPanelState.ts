@@ -29,6 +29,7 @@ import {
 } from '@/lib/generation/modelRandomizationPresets';
 import { findSceneGenerationCandidates } from '@/lib/generation/sceneCandidates';
 import { requestError } from '@/lib/http/requestError';
+import { randomUuid } from '@/lib/randomUuid';
 import { noticeFromError } from '@/lib/notices';
 import { exportSceneArchive } from '@/lib/scenes/sceneArchive';
 import {
@@ -450,7 +451,7 @@ export function useGenerationPanelState({
       let label = '';
       for (; generated < count && !stopGenerationRef.current; generated++) {
         if (count > 1) setGenerationProgress(`${generated + 1}/${count}`);
-        const seed = Number.parseInt(crypto.randomUUID().slice(0, 8), 16);
+        const seed = Number.parseInt(randomUuid().slice(0, 8), 16);
         const state = await appendState(
           seed,
           sourceRandomization,

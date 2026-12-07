@@ -438,6 +438,11 @@ function glbMeshTriangles(
   return triangles;
 }
 
+/** `push(...items)` passes every item as an argument and overflows the stack on large meshes. */
+function appendTriangles(target: MeshTriangle[], items: readonly MeshTriangle[]): void {
+  for (const item of items) target.push(item);
+}
+
 function glbTriangles(
   bytes: Uint8Array,
   sourceTransform: readonly number[] = Y_UP_TO_Z_UP,
@@ -447,7 +452,7 @@ function glbTriangles(
   const nodes = document.nodes ?? [];
   if (!nodes.length) {
     for (let meshIndex = 0; meshIndex < (document.meshes ?? []).length; meshIndex++) {
-      triangles.push(...glbMeshTriangles(document, binary, meshIndex, sourceTransform));
+      appendTriangles(triangles, glbMeshTriangles(document, binary, meshIndex, sourceTransform));
     }
   } else {
     const visiting = new Set<number>();
@@ -458,7 +463,7 @@ function glbTriangles(
       visiting.add(nodeIndex);
       const transform = matrixProduct(parentTransform, gltfNodeMatrix(node));
       if (node.mesh !== undefined) {
-        triangles.push(...glbMeshTriangles(document, binary, node.mesh, transform));
+        appendTriangles(triangles, glbMeshTriangles(document, binary, node.mesh, transform));
       }
       for (const child of node.children ?? []) visit(child, transform);
       visiting.delete(nodeIndex);
@@ -825,11 +830,19 @@ function normalForTriangle([first, second, third]: readonly [Vec3, Vec3, Vec3]):
   return [normal[0] / length, normal[1] / length, normal[2] / length];
 }
 
+/** MuJoCo's STL decoder rejects a mesh with more faces than this. */
+export const MAX_STL_TRIANGLES = 200_000;
+
 function binaryStlFromTriangles(triangles: readonly MeshTriangle[], name: string): Uint8Array {
   const validTriangles = triangles
     .map((triangle) => ({ triangle, normal: normalForTriangle(triangle.vertices) }))
     .filter((entry): entry is { triangle: MeshTriangle; normal: Vec3 } => Boolean(entry.normal));
   if (!validTriangles.length) throw new Error('The mesh contains no non-degenerate triangles.');
+  if (validTriangles.length > MAX_STL_TRIANGLES) {
+    throw new Error(
+      `The mesh has ${validTriangles.length.toLocaleString('en-US')} triangles, and MuJoCo loads at most ${MAX_STL_TRIANGLES.toLocaleString('en-US')} per mesh. Reduce the triangle count in a 3D editor and upload it again.`,
+    );
+  }
 
   const bytes = new Uint8Array(84 + validTriangles.length * 50);
   const header = new TextEncoder().encode(name.slice(0, 80));

@@ -14,6 +14,7 @@ import {
   type MeshSourceUnit,
   type MeshSourceUpAxis,
 } from '@/lib/scenes/assetsApi';
+import { GLB_FILE, USD_FILE } from '@/lib/scenes/obj2mjcfApi';
 
 export function MeshUploadDialog({
   file,
@@ -64,6 +65,9 @@ export function MeshUploadDialog({
   onTextureFilesChange: (files: readonly File[]) => void;
   onSubmit: (event: FormEvent<HTMLFormElement>) => void;
 }) {
+  const isUsd = file ? USD_FILE.test(file.name) : false;
+  const isGlb = file ? GLB_FILE.test(file.name) : false;
+  const convertsObject = Boolean(mtlFile) || isUsd || isGlb;
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4"
@@ -129,8 +133,9 @@ export function MeshUploadDialog({
               {file ? 'Change file' : 'Select file'}
             </Button>
             <p className="mt-2 text-[11px] leading-4 text-muted">
-              GLB, OBJ, or STL files up to 200 MB; OBJ + MTL conversion accepts up to 500 MB per
-              file.
+              OBJ or STL files up to 200 MB; OBJ + MTL conversion accepts up to 500 MB per file. GLB,
+              USD, USDA, USDC, or USDZ files up to 200 MB are converted and added with their colours
+              and textures; pack a multi-file USD asset as USDZ first.
             </p>
           </fieldset>
 
@@ -246,7 +251,7 @@ export function MeshUploadDialog({
           </label>
 
           <fieldset
-            disabled={Boolean(mtlFile)}
+            disabled={convertsObject}
             className="space-y-3 border border-border bg-surface-raised p-3"
           >
             <legend className="px-1 text-[11px] text-muted">Calibration</legend>
@@ -291,9 +296,13 @@ export function MeshUploadDialog({
               </select>
             </label>
             <p className="text-[10px] leading-4 text-muted">
-              {mtlFile
-                ? 'OBJ + MTL conversion adds the object directly, using its source scale and Y-up orientation. Calibrate it in the inspector after insertion.'
-                : 'Meshes are converted to metres and MuJoCo Z-up before placement.'}
+              {isUsd
+                ? 'USD conversion adds the object directly, using the units and up axis stored in the file.'
+                : isGlb
+                  ? 'GLB conversion adds the object directly as metres and Y-up, with its colours and textures. Calibrate it in the inspector after insertion.'
+                  : mtlFile
+                    ? 'OBJ + MTL conversion adds the object directly, using its source scale and Y-up orientation. Calibrate it in the inspector after insertion.'
+                    : 'Meshes are converted to metres and MuJoCo Z-up before placement.'}
             </p>
           </fieldset>
 
@@ -305,10 +314,10 @@ export function MeshUploadDialog({
             <Button type="submit" variant="primary" disabled={!file || isPending}>
               <FileUp />
               {isPending
-                ? mtlFile
+                ? convertsObject
                   ? 'Converting object'
                   : 'Uploading object'
-                : mtlFile
+                : convertsObject
                   ? 'Convert and add'
                   : 'Upload object'}
             </Button>

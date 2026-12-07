@@ -12,7 +12,7 @@ export interface ObjectAssetUsage {
 }
 
 const MiB = 1024 * 1024;
-const MAX_SCENE_TRIANGLES = 1_000_000;
+const MAX_SCENE_TRIANGLES = 3_000_000;
 const MAX_TEXTURE_BYTES = 128 * MiB;
 const MAX_STAGED_BYTES = 256 * MiB;
 const usageCache = new WeakMap<Uint8Array, ObjectAssetUsage>();

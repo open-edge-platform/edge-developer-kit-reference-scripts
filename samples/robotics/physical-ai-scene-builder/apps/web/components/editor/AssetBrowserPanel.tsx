@@ -12,7 +12,6 @@ import type { BoxFace, MeshObjectPlacement, PrimitiveObjectPlacement } from '@/l
 import { listRobotMeshReferences } from '@/lib/scenes/api';
 import {
   CATEGORIES,
-  convertUsdToGlb,
   createCustomAsset,
   createMaterial,
   createPrimitiveAsset,
@@ -29,7 +28,14 @@ import {
   type MeshSourceUpAxis,
   type SceneAsset,
 } from '@/lib/scenes/assetsApi';
-import { convertObjToMjcf, type Obj2MjcfConversion } from '@/lib/scenes/obj2mjcfApi';
+import {
+  GLB_FILE,
+  USD_FILE,
+  convertGlbToMjcf,
+  convertObjToMjcf,
+  convertUsdToMjcf,
+  type Obj2MjcfConversion,
+} from '@/lib/scenes/obj2mjcfApi';
 import {
   convertImageTo3d,
   getImageTo3dServiceStatus,
@@ -49,7 +55,6 @@ export type { SceneAsset, SceneAssetArtifact } from '@/lib/scenes/assetsApi';
 
 const ASSET_KINDS: readonly AssetKind[] = ['mesh', 'material'];
 const ACCEPTED_MESH_FILES = '.glb,.obj,.stl,.usd,.usda,.usdc,.usdz';
-const USD_FILE = /\.(usd|usda|usdc|usdz)$/i;
 
 export function AssetBrowserPanel({
   previewAssetId,
@@ -263,6 +268,53 @@ export function AssetBrowserPanel({
       setObjTextureFiles([]);
     },
   });
+  const convertGlb = useMutation({
+    mutationFn: async () => {
+      if (!meshFile) throw new Error('Choose a GLB file.');
+      const { libraryError, ...conversion } = await convertGlbToMjcf({
+        file: meshFile,
+        name: meshName,
+        category: uploadCategory,
+      });
+      // The route saves the object to the library, so list it even if placement fails.
+      queryClient.invalidateQueries({ queryKey: ['assets'] });
+      setManagementError(
+        libraryError ? `The object was placed but not saved to the library: ${libraryError}` : null,
+      );
+      await onAddObjectModel(conversion);
+    },
+    onSuccess: () => {
+      setMeshFormOpen(false);
+      setMeshFile(null);
+      setMeshName('');
+    },
+  });
+  const convertUsd = useMutation({
+    mutationFn: async () => {
+      if (!meshFile) throw new Error('Choose a USD file.');
+      const { libraryError, warnings, ...conversion } = await convertUsdToMjcf({
+        file: meshFile,
+        name: meshName,
+        category: uploadCategory,
+      });
+      // The route saves the object to the library, so list it even if placement fails.
+      queryClient.invalidateQueries({ queryKey: ['assets'] });
+      setManagementError(
+        [
+          ...warnings,
+          ...(libraryError
+            ? [`The object was placed but not saved to the library: ${libraryError}`]
+            : []),
+        ].join(' ') || null,
+      );
+      await onAddObjectModel(conversion);
+    },
+    onSuccess: () => {
+      setMeshFormOpen(false);
+      setMeshFile(null);
+      setMeshName('');
+    },
+  });
   const applyMaterial = useMutation({
     mutationFn: ({ asset, face }: { asset: SceneAsset; face: BoxFace | null }) =>
       onApplyMaterial(asset, face),
@@ -294,23 +346,12 @@ export function AssetBrowserPanel({
             onChange={(event) => {
               const file = event.currentTarget.files?.[0];
               event.currentTarget.value = '';
-              if (file && USD_FILE.test(file.name)) {
-                // USD is converted to a Y-up, metre GLB on the server, then uploads as a GLB.
-                setManagementError(null);
-                convertUsdToGlb(file)
-                  .then(({ glb, info }) => {
-                    setMeshFile(glb);
-                    setMtlFile(null);
-                    setObjTextureFiles([]);
-                    setUploadUnit('m');
-                    setUploadUpAxis('y');
-                    if (info.warnings.length) setManagementError(info.warnings.join(' '));
-                  })
-                  .catch((error: Error) => setManagementError(error.message));
-              } else if (file) {
-                setMeshFile(file);
-                setMtlFile(null);
-                setObjTextureFiles([]);
+              if (!file) return;
+              setMeshFile(file);
+              setMtlFile(null);
+              setObjTextureFiles([]);
+              // USD carries its own units and up axis, so the calibration controls do not apply.
+              if (!USD_FILE.test(file.name)) {
                 setUploadUpAxis(file.name.toLowerCase().endsWith('.glb') ? 'y' : 'z');
               }
             }}
@@ -473,8 +514,19 @@ export function AssetBrowserPanel({
             textureFiles={objTextureFiles}
             mtlInput={mtlInput}
             textureInput={objTextureInput}
-            isPending={upload.isPending || convertObject.isPending}
-            error={upload.error?.message ?? convertObject.error?.message ?? null}
+            isPending={
+              upload.isPending ||
+              convertObject.isPending ||
+              convertUsd.isPending ||
+              convertGlb.isPending
+            }
+            error={
+              upload.error?.message ??
+              convertObject.error?.message ??
+              convertUsd.error?.message ??
+              convertGlb.error?.message ??
+              null
+            }
             onClose={() => setMeshFormOpen(false)}
             onNameChange={setMeshName}
             onCategoryChange={setUploadCategory}
@@ -490,7 +542,25 @@ export function AssetBrowserPanel({
             onTextureFilesChange={(files) => setObjTextureFiles([...files])}
             onSubmit={(event) => {
               event.preventDefault();
-              if (!meshFile || upload.isPending || convertObject.isPending) return;
+              if (
+                !meshFile ||
+                upload.isPending ||
+                convertObject.isPending ||
+                convertUsd.isPending ||
+                convertGlb.isPending
+              ) {
+                return;
+              }
+              if (USD_FILE.test(meshFile.name)) {
+                setManagementError(null);
+                convertUsd.mutate();
+                return;
+              }
+              if (GLB_FILE.test(meshFile.name)) {
+                setManagementError(null);
+                convertGlb.mutate();
+                return;
+              }
               if (meshFile.name.toLowerCase().endsWith('.obj') && mtlFile) {
                 convertObject.mutate();
                 return;

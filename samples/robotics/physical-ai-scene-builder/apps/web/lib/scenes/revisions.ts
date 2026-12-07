@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import type { PersistedBackdropV2 } from '../editor/texturePersistence';
+import { randomUuid } from '../randomUuid';
 
 const MAX_REVISIONS = 50;
 const MAX_REVISION_STORAGE_CHARS = 1_000_000;
@@ -81,7 +82,7 @@ export function recordSceneRevision(
 ): SceneRevision | null {
   if (!storage || !xml.trim()) return null;
   const revision: SceneRevision = {
-    id: `${Date.now()}-${crypto.randomUUID()}`,
+    id: `${Date.now()}-${randomUuid()}`,
     sceneId,
     name: name.trim() || 'Untitled scene',
     xml,
