@@ -58,9 +58,9 @@ test = ["pytest>=8.0", "jsonschema>=4.0"]
 hardware = ["lerobot[feetech]==0.6.0", "mujoco>=3.10.0", "opencv-python-headless"]
 # Converts an uploaded OBJ+MTL+texture into an MJCF asset (web/app/api/assets/obj2mjcf).
 obj2mjcf = ["obj2mjcf>=0.0.25"]
-# Converts an uploaded USD/USDZ asset into a GLB (robotic_studio.usd_import, web/app/api/assets/usd-to-glb)
-# and a USD or MJCF robot into robot MJCF (robotic_studio.robot_import, web/app/api/robots/import),
-# which MuJoCo loads and checks.
+# Converts an uploaded USD/USDZ asset into a GLB (robotic_studio.usd_import, the first step of
+# web/app/api/assets/usd-to-mjcf) and a USD or MJCF robot into robot MJCF
+# (robotic_studio.robot_import, web/app/api/robots/import), which MuJoCo loads and checks.
 usd = ["usd-core>=26.11", "Pillow>=13.0.0", "mujoco>=3.10.0"]
 
 [build-system]

@@ -27,14 +27,25 @@ export function pythonWorkerEnvironment(
 
 /**
  * Resolves how to invoke a Python worker: a directly configured interpreter
- * (ROBOTIC_STUDIO_PYTHON) or `uv run --project <projectPath> --extra <extra> --locked python`.
+ * (ROBOTIC_STUDIO_PYTHON) or `uv run --project <projectPath> --extra <extra>... --locked python`.
  */
-export function resolvePythonRunner(projectPath: string, extra: string): PythonRunner {
+export function resolvePythonRunner(
+  projectPath: string,
+  extra: string | readonly string[],
+): PythonRunner {
   const configuredPython = process.env.ROBOTIC_STUDIO_PYTHON?.trim();
   if (configuredPython) return { command: configuredPython, args: [] };
+  const extras = typeof extra === 'string' ? [extra] : extra;
   return {
     command: process.env.ROBOTIC_STUDIO_UV?.trim() || 'uv',
-    args: ['run', '--project', projectPath, '--extra', extra, '--locked', 'python'],
+    args: [
+      'run',
+      '--project',
+      projectPath,
+      ...extras.flatMap((name) => ['--extra', name]),
+      '--locked',
+      'python',
+    ],
   };
 }
 

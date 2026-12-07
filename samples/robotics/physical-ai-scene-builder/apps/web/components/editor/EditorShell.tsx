@@ -158,6 +158,7 @@ import {
 } from '@/lib/scenes/assetReferences';
 import { assertObjectSceneBudget } from '@/lib/editor/objectBudget';
 import { getAsset, objectModelConversion, queryAssets } from '@/lib/scenes/assetsApi';
+import { randomUuid } from '@/lib/randomUuid';
 import { sha256Hex } from '@/lib/scenes/sha256';
 import { downloadSceneArchive, downloadSceneXml, xmlFilename } from '@/lib/scenes/sceneArchive';
 import {
@@ -3014,7 +3015,7 @@ export function EditorShell({
           : FREE_VIEW_SIZE,
         command.input,
       );
-      const id = crypto.randomUUID();
+      const id = randomUuid();
       const captured = await new Promise<CameraCaptureResult>((resolve) => {
         const timer = setTimeout(
           () =>

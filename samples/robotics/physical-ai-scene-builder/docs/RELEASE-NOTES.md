@@ -23,6 +23,14 @@ SPDX-License-Identifier: Apache-2.0
   `get_robot_import_job`, then add it with `add_robot`. `import_robot` is off until you expose it.
   `list_robots` now shows each robot's format and base type, and `add_robot` takes a `position`
   and `yaw`.
+- USD import keeps colours and textures: **Upload object** now converts a `.usd`, `.usda`,
+  `.usdc`, or `.usdz` file to an MJCF object (through GLB, OBJ + MTL, and `obj2mjcf`), adds it to
+  the scene, and saves it to the asset library. Before, the converted mesh lost its colours and
+  textures. Pack a multi-file USD asset as USDZ first.
+- GLB upload keeps colours and textures: **Upload object** now converts a `.glb` file to an MJCF
+  object (through OBJ + MTL and `obj2mjcf`), adds it to the scene, and saves it to the asset
+  library. Before, a GLB became a library mesh converted to STL, which dropped its materials. The
+  unit, up-axis, and collision options no longer apply to GLB; GLB is metres and Y-up.
 
 ## v0.1.1 (2026-11-05)
 
