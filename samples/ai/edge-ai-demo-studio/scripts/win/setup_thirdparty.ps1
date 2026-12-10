@@ -19,10 +19,10 @@ $SCRIPT_DIR = Split-Path -Parent $MyInvocation.MyCommand.Definition
 # Each download is checked against the SHA-256 beside its URL (see thirdparty_integrity.ps1). Moving
 # to another release means updating both, from the project's own checksum list where it has one.
 $THIRDPARTY_DIR = if ($args.Count -ge 1) { $args[0] } else { Join-Path $SCRIPT_DIR '..\..\thirdparty' }
-$NODE_VERSION = "v24.22.2"
+$NODE_VERSION = "v24.23.0"
 $NODE_URL = "https://nodejs.org/dist/$NODE_VERSION/node-$NODE_VERSION-win-x64.zip"
-# From https://nodejs.org/dist/v24.22.2/SHASUMS256.txt
-$NODE_SHA256 = "ca1bff5d8ead13c9f2ea404a176db46bd430704d5b5113734049fa365e7799e2"
+# From https://nodejs.org/dist/v24.23.0/SHASUMS256.txt
+$NODE_SHA256 = "7f8cb5585b380e593928948c25f94dedea987f5f5a8d51fbbf3b2a1511cc8772"
 $NODE_DIR = Join-Path $THIRDPARTY_DIR 'node'
 $NODE_PATH = Join-Path $NODE_DIR 'node.exe'
 

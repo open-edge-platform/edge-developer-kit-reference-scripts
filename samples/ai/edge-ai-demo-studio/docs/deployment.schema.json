@@ -4901,7 +4901,8 @@
               "description": "Accelerator to run on (e.g. CPU, GPU, NPU)",
               "examples": [
                 "CPU",
-                "XPU"
+                "AUTO",
+                "GPU"
               ],
               "type": "string",
               "minLength": 1
@@ -4915,7 +4916,12 @@
               ]
             },
             "quant": {
-              "description": "Weight format / quantization",
+              "description": "Weight format / quantization (precision the model is converted to; default auto)",
+              "examples": [
+                "auto",
+                "fp16",
+                "fp32"
+              ],
               "type": "string"
             },
             "params": {
@@ -4953,7 +4959,12 @@
             ]
           },
           "quant": {
-            "description": "Weight format / quantization",
+            "description": "Weight format / quantization (precision the model is converted to; default auto)",
+            "examples": [
+              "auto",
+              "fp16",
+              "fp32"
+            ],
             "type": "string"
           },
           "params": {

@@ -1,7 +1,7 @@
 # Copyright (C) 2026 Intel Corporation
 # SPDX-License-Identifier: Apache-2.0
 
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Optional
 
 from pydantic import BaseModel, HttpUrl
@@ -16,7 +16,8 @@ class WebhookSubscriber(SQLModel, table=True):
     url: str = Field(index=True, unique=True)
     threshold: float = Field(default=0.6)
     api_key: Optional[str] = Field(default=None)
-    created_at: datetime = Field(default_factory=datetime.now)
+    # Aware: newer sqlmodel refuses to store a naive datetime (and reads old naive rows as UTC).
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
 
 class WebhookSubscription(BaseModel):

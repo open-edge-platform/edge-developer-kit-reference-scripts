@@ -250,8 +250,9 @@ Identify and label speakers in audio recordings using pyannote.audio speaker dia
 | Instances | up to 5 in total |
 | Engines | `worker` |
 | Default model | `pyannote/speaker-diarization-community-1` on `CPU` |
-| Devices | `CPU`, `XPU` |
+| Devices | `CPU`, `AUTO`, `GPU` |
 | Custom models | no |
+| Weight formats (`quant`) | `auto`, `fp16`, `fp32` (default `auto`) |
 | Model sources | `huggingface`, `modelscope` |
 | Supported OS | `linux`, `windows` |
 
@@ -259,7 +260,7 @@ Known models:
 
 | Model (`models.default.name`) | Devices | Backend |
 | --- | --- | --- |
-| `pyannote/speaker-diarization-community-1` | `CPU`, `XPU` | `pytorch` |
+| `pyannote/speaker-diarization-community-1` | `CPU`, `AUTO`, `GPU` | `openvino` |
 
 ### `embeddings` — Text Embedding
 

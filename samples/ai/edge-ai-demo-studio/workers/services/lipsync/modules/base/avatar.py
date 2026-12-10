@@ -7,6 +7,24 @@ import numpy as np
 from functools import lru_cache
 from PIL import ImageFont, ImageDraw, Image
 from modules.base.logger import getLogger
+from worker_common import models_dir
+
+# Noto Sans CJK (SIL Open Font License 1.1) at the Sans2.004 release, fetched on startup by
+# main.ensure_subtitle_font. Every face covers Latin, Chinese, Japanese and Korean; the face
+# follows the subtitle language so each gets its own region's glyph forms.
+SUBTITLE_FONT_URL = (
+    "https://raw.githubusercontent.com/notofonts/noto-cjk/Sans2.004/Sans/OTC/NotoSansCJK-Regular.ttc"
+)
+SUBTITLE_FONT_SHA256 = "b76b0433203017ca80401b2ee0dd69350349871c4b19d504c34dbdd80541690a"
+SUBTITLE_FONT_PATH = models_dir("fonts", "NotoSansCJK-Regular.ttc")
+_FONT_FACES = {"ja-JP": 0, "ko-KR": 1, "zh-CN": 2, "zh-TW": 3, "zh-HK": 4}
+
+
+@lru_cache(maxsize=8)
+def _subtitle_font(size, language_code):
+    return ImageFont.truetype(
+        str(SUBTITLE_FONT_PATH), size, index=_FONT_FACES.get(language_code, 0)
+    )
 
 
 def text_wrapper(cv_image, text, language_code="en-US", image_width=868):
@@ -40,10 +58,9 @@ def _draw_subtitle(canvas, text, language_code, image_width):
     margin = int(20 * image_ratio)
     max_text_width = image_width_actual - 2 * margin
 
-    fontpath = "./data/fonts/simsun.ttc"
     font_size = float(40 * image_ratio)
     font_stroke_width = float(1 * image_ratio)
-    font = ImageFont.truetype(fontpath, font_size)
+    font = _subtitle_font(font_size, language_code)
 
     is_cjk = language_code in ["zh-TW", "zh-CN", "ja-JP"]
     tokens = list(text) if is_cjk else text.split()

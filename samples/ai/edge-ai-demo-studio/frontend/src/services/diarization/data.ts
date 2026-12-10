@@ -3,6 +3,7 @@
 
 import { Users } from 'lucide-react'
 import type { Service as PayloadService } from '@/payload-types'
+import { getEffectivePrecision } from '@/services/model-config'
 import type { ServiceMeta, WorkerConfig } from '@/services/types'
 import { serviceConfig } from './config'
 
@@ -45,6 +46,9 @@ export const worker: WorkerConfig = {
       doc.models?.default?.device ?? 'CPU',
       '--source',
       source,
+      '--precision',
+      getEffectivePrecision(serviceConfig, doc.models?.default?.quant) ??
+        'auto',
     ]
     return args
   },

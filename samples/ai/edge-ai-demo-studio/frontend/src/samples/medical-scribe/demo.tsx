@@ -163,6 +163,13 @@ function MedicalScribeDemoInner({ sample: _sample }: { sample: Sample }) {
     advanceTo('report')
   }
 
+  const handleStopReport = () => {
+    soapReport.stop()
+    // `onFinish` skips aborted requests, so the generating marker is cleared here.
+    setGeneratingSessionId(null)
+    soapReport.reset()
+  }
+
   // Picking (or creating) a session opens its transcript, as a list opens
   // its item on a phone; the Sessions button leads back.
   const handleSelectSession = (id: string) => {
@@ -320,6 +327,7 @@ function MedicalScribeDemoInner({ sample: _sample }: { sample: Sample }) {
           onStopRecording={() => void recording.stop()}
           onUploadAudio={handleUploadAudio}
           onGenerateReport={handleGenerateReport}
+          onStopReport={handleStopReport}
           isGeneratingReport={selectedIsGenerating}
           isAnyReportGenerating={soapReport.isGenerating}
           statusClassName="@4xl:hidden"

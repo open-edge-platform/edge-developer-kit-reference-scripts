@@ -16,7 +16,6 @@ from collections import deque
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Callable, Literal, Optional
-import httpx
 import openai
 import requests
 import time
@@ -69,7 +68,8 @@ CONFIG = {
 
 # A generation runs for as long as its steps take (minutes on a CPU), so a
 # call to OVMS has no read timeout; a dead OVMS closes the connection instead.
-OVMS_TIMEOUT = httpx.Timeout(None, connect=10.0)
+# openai's own Timeout: newer SDKs run on httpx2 and reject an httpx.Timeout.
+OVMS_TIMEOUT = openai.Timeout(None, connect=10.0)
 # Seconds to wait for OVMS's /v1/config.
 OVMS_CONFIG_TIMEOUT = 10
 

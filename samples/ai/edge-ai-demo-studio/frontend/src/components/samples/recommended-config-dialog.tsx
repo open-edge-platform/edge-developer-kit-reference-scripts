@@ -18,7 +18,6 @@ import { shapedStatusDotClass } from '@/components/common/tones'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogFooter } from '@/components/ui/dialog'
-import { ScrollArea } from '@/components/ui/scroll-area'
 import { useSystemInfo } from '@/context/system-info-context'
 import { useReturnFocus } from '@/hooks/use-return-focus'
 import { plural } from '@/lib/browser/format'
@@ -141,7 +140,7 @@ export function RecommendedConfigDialog({
   return (
     <Dialog open={open} onOpenChange={handleClose}>
       <DialogContent
-        className="gap-0 overflow-hidden p-0 sm:max-w-lg"
+        className="gap-0 p-0 sm:max-w-lg"
         onCloseAutoFocus={returnFocus}
       >
         <DialogHeroHeader
@@ -150,32 +149,30 @@ export function RecommendedConfigDialog({
           description="Current → proposed settings for each service this sample uses. Nothing changes until you apply: a service that is not set up yet gets an instance with these settings, and running services restart to pick the new settings up — or take them on a new instance, leaving the current one as it is."
         />
 
-        {/* Keep long model names from widening the dialog: Radix lays the
-            viewport's content out as a table, so force it to a block. */}
+        {/* The dialog scrolls as a whole, so the list is not a scroll area of
+            its own: its max height would clip the rows, not scroll them. */}
         <div className="min-w-0 px-6 pt-1 pb-5">
-          <ScrollArea className="max-h-80 [&_[data-slot=scroll-area-viewport]>div]:block!">
-            <ul className="space-y-2 py-2">
-              {plans.map((plan) => (
-                <PlanRow
-                  key={plan.serviceId}
-                  plan={plan}
-                  appliedEntry={applied?.find(
-                    (p) => p.serviceId === plan.serviceId,
-                  )}
-                  result={results[plan.serviceId]}
-                  applying={
-                    isPending &&
-                    (inFlight?.some((p) => p.serviceId === plan.serviceId) ??
-                      false)
-                  }
-                  locked={isPending}
-                  onModeChange={(mode) =>
-                    setModes((prev) => ({ ...prev, [plan.serviceId]: mode }))
-                  }
-                />
-              ))}
-            </ul>
-          </ScrollArea>
+          <ul className="space-y-2 py-2">
+            {plans.map((plan) => (
+              <PlanRow
+                key={plan.serviceId}
+                plan={plan}
+                appliedEntry={applied?.find(
+                  (p) => p.serviceId === plan.serviceId,
+                )}
+                result={results[plan.serviceId]}
+                applying={
+                  isPending &&
+                  (inFlight?.some((p) => p.serviceId === plan.serviceId) ??
+                    false)
+                }
+                locked={isPending}
+                onModeChange={(mode) =>
+                  setModes((prev) => ({ ...prev, [plan.serviceId]: mode }))
+                }
+              />
+            ))}
+          </ul>
 
           {allDone && (
             <p
@@ -208,7 +205,7 @@ export function RecommendedConfigDialog({
           )}
         </div>
 
-        <DialogFooter className="border-border/60 bg-muted/20 border-t px-6 py-4">
+        <DialogFooter className="border-border/60 border-t px-6 py-4">
           <Button
             variant="outline"
             onClick={() => handleClose(false)}
@@ -320,24 +317,35 @@ function PlanRow({
                 {changes.map((c) => (
                   <div
                     key={c.label}
-                    className="flex flex-wrap items-center gap-1.5"
+                    className="grid grid-cols-[5rem_minmax(0,1fr)] gap-x-1.5"
                   >
-                    <dt className="text-muted-foreground w-20 shrink-0">
-                      {c.label}
-                    </dt>
-                    <dd className="flex min-w-0 items-center gap-1.5 font-mono">
-                      <span className="text-muted-foreground truncate">
-                        {c.from ?? '—'}
+                    <dt className="text-muted-foreground">{c.label}</dt>
+                    {/* Stacked, so a long model name wraps within the column
+                        instead of pushing the new value out of view. */}
+                    <dd className="min-w-0 font-mono">
+                      <span className="text-foreground flex items-start gap-1.5">
+                        <span className="text-muted-foreground block break-all">
+                          {c.from ?? '—'}
+                        </span>
+                        <ArrowRight
+                          className="text-muted-foreground/60 mt-0.5 h-3 w-3 shrink-0"
+                          aria-hidden
+                        />
+                        <span className="min-w-0 break-all">{c.to}</span>
                       </span>
-                      <ArrowRight
-                        className="text-muted-foreground/60 h-3 w-3 shrink-0"
-                        aria-hidden
-                      />
-                      <span className="text-foreground truncate">{c.to}</span>
                     </dd>
                   </div>
                 ))}
               </dl>
+              {plan.warning && !result && (
+                <p className="text-warning flex items-start gap-1.5 text-xs">
+                  <AlertTriangle
+                    className="mt-0.5 h-3 w-3 shrink-0"
+                    aria-hidden
+                  />
+                  {plan.warning}
+                </p>
+              )}
               {plan.create && !plan.target && !result && (
                 <p className="text-muted-foreground text-xs">
                   Not set up yet: an instance is created with these settings;

@@ -49,16 +49,23 @@ export function useSoapReport({
   requestParams,
   onFinish,
 }: SoapReportOptions) {
-  const { messages, sendMessage, status, setMessages, error, clearError } =
-    useChat({
-      transport: soapTransport,
-      // Called once per request however it ended; a broken or stopped stream is not saved.
-      onFinish: ({ message, isAbort, isError }) => {
-        if (isAbort || isError) return
-        const text = extractTextContent(message)
-        if (text) onFinish?.(stripMarkdownFence(text))
-      },
-    })
+  const {
+    messages,
+    sendMessage,
+    status,
+    setMessages,
+    error,
+    clearError,
+    stop,
+  } = useChat({
+    transport: soapTransport,
+    // Called once per request however it ended; a broken or stopped stream is not saved.
+    onFinish: ({ message, isAbort, isError }) => {
+      if (isAbort || isError) return
+      const text = extractTextContent(message)
+      if (text) onFinish?.(stripMarkdownFence(text))
+    },
+  })
   // The Text Generation instance this sample binds, for the chat route.
   const sampleInstances = useSampleInstancesBody()
 
@@ -81,6 +88,7 @@ export function useSoapReport({
   return {
     generate,
     reset,
+    stop: () => void stop(),
     isGenerating: status === 'submitted' || status === 'streaming',
     status,
     message: messages.findLast((m) => m.role === 'assistant'),

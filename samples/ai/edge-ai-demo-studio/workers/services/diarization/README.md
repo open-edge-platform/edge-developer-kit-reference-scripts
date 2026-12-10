@@ -11,6 +11,59 @@ snapshot bundles next to it (`segmentation/pytorch_model.bin`,
 under `<repo>/models/diarization/pyannote/speaker-diarization-community-1/`
 (`DIARIZATION_MODEL_ID` in `modules/models.py`).
 
+## OpenVINO
+
+The pipeline's two networks run on OpenVINO (`modules/ov_pyannote.py`, after the
+OpenVINO notebook
+[`pyannote-audio`](https://github.com/openvinotoolkit/openvino_notebooks/tree/latest/notebooks/pyannote-audio)).
+Everything else runs as it does in pyannote: the fbank front end (its
+`vmap`/Kaldi ops do not trace), clustering, PLDA, the progress hooks and
+cancellation. The first start converts the segmentation model and the embedding
+ResNet to IR in the snapshot's `openvino-<precision>/` folder, which takes a few
+seconds. That folder also holds `export.json`: when `EXPORT_VERSION` changes, the
+next start redoes the export. The PyTorch weights stay, because pyannote builds
+the pipeline from them.
+
+`--device` takes `CPU` (the default), `AUTO`, `GPU` or `GPU.N`. A `xpu`/`xpu:N`
+left from the former PyTorch backend becomes `AUTO`, which prefers a discrete
+GPU as XPU did. A CPU runs dynamic shapes. A GPU runs static ones: each batch is
+padded to a power of two, and every such shape is compiled at startup.
+
+`--precision` (the app's Precision setting) takes three values:
+
+- `auto`, the default: `fp32` on a CPU and `fp16` elsewhere. With `--device
+  AUTO`, it decides for the device OpenVINO selects, which a one-op probe
+  finds out. FP16 is no faster on a CPU (below), so a CPU keeps PyTorch's 
+  exact results at no cost, and a GPU gets FP16 speed.
+- `fp16`: FP16 weights, and each device's default math, which is FP16 on a GPU.
+- `fp32`: FP32 weights and FP32 math on every device
+  (`INFERENCE_PRECISION_HINT=f32`). This also covers a CPU with native BF16.
+
+Accuracy is measured against the PyTorch pipeline on the 30 s pyannote sample,
+the 95 s and 50 s test clips, and all three joined into one clip:
+
+- `fp32` is identical: DER 0.0 against PyTorch's turns, voice prints at
+  cosine 1.000000.
+- `fp16` keeps the speaker counts. DER against PyTorch's turns is 0.07% to
+  0.28%, a few boundary frames. Voice prints are at cosine 0.9995 or higher, and
+  their similarities to an enrolled voice print move by 0.002 at most (the
+  match threshold is 0.5).
+
+FP16 weights alone do not make anything faster: the gain comes from FP16 math
+on a GPU. On a CPU without native FP16 or BF16 (such as this i9-13900K), `fp16`
+also runs FP32 math, so it is as fast as `fp32`. Time for the 95 s clip on an
+i9-13900K, an Arc Pro B60 and a UHD 770:
+
+| Run on | `fp16` | `fp32` |
+| --- | --- | --- |
+| PyTorch CPU (former backend) | – | 30 s |
+| PyTorch XPU, B60 (former backend) | – | 2.6 s |
+| OpenVINO CPU | 11.6 s | 12.0 s |
+| OpenVINO B60 | 1.0 s | 2.4 s |
+| OpenVINO UHD 770 iGPU | 16.7 s | 21.9 s |
+
+The iGPU is slower than the CPU here, so `CPU` stays the default device.
+
 ## Live diarization
 
 `WS /v1/audio/stream` diarizes a live microphone on the speech-to-text

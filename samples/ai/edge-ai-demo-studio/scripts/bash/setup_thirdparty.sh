@@ -12,10 +12,10 @@ source "$SCRIPT_DIR/thirdparty_integrity.sh"
 # Each download is checked against the SHA-256 beside its URL (see thirdparty_integrity.sh). Moving
 # to another release means updating both, from the project's own checksum list where it has one.
 THIRDPARTY_DIR="${1:-$SCRIPT_DIR/../../thirdparty}"
-NODE_VERSION="v24.22.2"
+NODE_VERSION="v24.23.0"
 NODE_URL="https://nodejs.org/dist/$NODE_VERSION/node-$NODE_VERSION-linux-x64.tar.xz"
-# From https://nodejs.org/dist/v24.22.2/SHASUMS256.txt
-NODE_SHA256="48cc0e21e048790e54c0cf5749c2725005313d652651c40b7a21feb9697aaf75"
+# From https://nodejs.org/dist/v24.23.0/SHASUMS256.txt
+NODE_SHA256="2fc22187ff0f84142061112bb34fa8e1f5161172f0735b8aa98ba45917fa2369"
 NODE_DIR="$THIRDPARTY_DIR/node"
 NODE_PATH="$NODE_DIR/bin/node"
 

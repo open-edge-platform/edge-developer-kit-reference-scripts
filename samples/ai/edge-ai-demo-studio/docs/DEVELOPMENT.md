@@ -664,6 +664,7 @@ Services with a choice:
 | Speech to Text (MERaLiON backend) | MERaLiON-3-3B-ASR only | int8, int4 (the decoder; the speech encoder is always INT8) | int8 | `--precision` → NNCF weight compression at export | `models/stt/meralion/MERaLiON/MERaLiON-3-3B-ASR/openvino-<precision>/` |
 | Text to Speech | SpeechT5 (OEP worker) | fp32, fp16, int8, int4 | int8 | `--dtype` | `models/tts/oep-tts/openvino/<model>__<precision>/` |
 | Image Generation | Stable Diffusion XL, custom ids that are not OpenVINO IR | fp32, fp16, int8, int4 | int8 | `--precision` → `ovms --pull --weight-format` | `models/ovms/` (int8 and pre-converted), `models/ovms/precision-<precision>/` |
+| Diarization | pyannote Speaker Diarization Community-1 (the segmentation and embedding networks) | auto, fp16, fp32 | auto: FP32 on a CPU (FP16 is no faster there, and FP32 matches PyTorch exactly), FP16 elsewhere | `--precision` | `models/diarization/pyannote/speaker-diarization-community-1/openvino-<precision>/` |
 | Lipsync | Wav2Lip | auto, fp16, int8 | auto: INT8 on CPU, NPU and integrated GPUs, FP16 elsewhere | `--int8` / `--no-int8` (auto sends neither) | `models/wav2lip/checkpoints/wav2lipv2_ov/`, `…/wav2lipv2_ov_int8/` |
 | Embeddings | Qwen3 Embedding | fp16, int8 | int8 | `--precision` → upstream `MODEL_CONFIGS` `weight_format` | `models/embeddings/ov-models/<model>/<PRECISION>/` |
 | OCR | PaddleOCR-VL, PaddleOCR-VL-1.5 (the language model) | fp16, int8, int4 | int8 | `--precision` → load options `llm_int8` / `llm_int4` | `models/ocr/paddleocr_vl/<model>/llm_stateful{,_int8,_int4}.xml` |
@@ -690,7 +691,6 @@ Models at a fixed precision, measured from the files on disk on 2026-10-14 (weig
 | Face Recognition | YuNet + SFace | FP32 | OpenCV Zoo ONNX (INT8 versions also exist upstream) |
 | Frame Generation | RIFE | FP16 | converted with `compress_to_fp16` |
 | Image Upscaling | Swin2SR, SPAN, DAT2, AuraSR, Open Model Zoo single-image-super-resolution-1032 | FP16 | converted with `compress_to_fp16` (the transformers' attention is not quantized; SPAN and AuraSR have no INT8 export yet); the OMZ IR downloaded at FP16 |
-| Diarization | pyannote Speaker Diarization Community-1 | FP32 | PyTorch weights |
 
 Caveats:
 
