@@ -27,6 +27,10 @@ export interface RecommendedServiceConfig {
   backend?: string
   /** The pinned model's type when not plain text: `multimodal` marks a vision model. */
   modelType?: string
+  /** Instance metadata the model needs (e.g. `{ sttBackend: 'ovms' }`), merged into the instance's. */
+  metadata?: Record<string, string | number | boolean>
+  /** Shown when applying changes one of the instance's `metadata` keys. */
+  metadataWarning?: string
 }
 
 export interface ServiceDependency {
@@ -139,6 +143,8 @@ export interface ResolvedRecommendation {
   quant?: string
   backend?: string
   modelType?: string
+  metadata?: Record<string, string | number | boolean>
+  metadataWarning?: string
   /** True when the preferred device was unavailable and a fallback was used. */
   fellBack: boolean
   /** Human-readable explanation of the fallback (e.g. "GPU.1 not available — using GPU.0"). */
@@ -167,6 +173,8 @@ export function resolveRecommendedConfigs(
         quant: rec.quant,
         backend: rec.backend,
         modelType: rec.modelType,
+        metadata: rec.metadata,
+        metadataWarning: rec.metadataWarning,
         fellBack: resolved?.fellBack ?? false,
         fallbackNote: resolved?.note,
       },

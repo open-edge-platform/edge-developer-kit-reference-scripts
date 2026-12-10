@@ -20,15 +20,21 @@ export const sample: Sample = {
       role: 'required',
       recommended: {
         device: 'GPU.0',
-        model: 'openai/whisper-large-v3-turbo',
+        // Qwen3-ASR runs only on the OVMS backend (not OEP or MERaLiON), so the recommendation
+        // pins it too; the warning shows only when the instance is on another backend.
+        model: 'Qwen/Qwen3-ASR-1.7B-hf',
+        metadata: { sttBackend: 'ovms' },
+        metadataWarning:
+          "Qwen3 ASR runs only on OpenVINO Model Server, so this instance switches to that backend. Apps using OEP's streaming responses or /v1/realtime stop working; live transcription moves to /v1/audio/stream.",
       },
     },
     {
       serviceId: 'diarization',
       role: 'required',
       recommended: {
-        device: 'xpu:0',
+        device: 'GPU.0',
         model: 'pyannote/speaker-diarization-community-1',
+        quant: 'auto',
       },
     },
     {

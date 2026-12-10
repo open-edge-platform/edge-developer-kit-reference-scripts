@@ -27,13 +27,15 @@ from modules.jobs import (
 )
 from modules.live import LiveDiarization
 from modules.models import initialize_pipeline
+from modules.ov_pyannote import DEFAULT_PRECISION, PRECISIONS
 
 logger = logging.getLogger("uvicorn.error")
 
 CONFIG = {
     "port": 8026,
-    "device": "cpu",
+    "device": "CPU",
     "source": "huggingface",
+    "precision": DEFAULT_PRECISION,
 }
 
 DIARIZATION_PIPELINE = None
@@ -51,7 +53,7 @@ def _check_audio_size(audio_bytes: bytes) -> None:
 async def lifespan(app: FastAPI):
     global DIARIZATION_PIPELINE
     logger.info("Initializing diarization worker...")
-    DIARIZATION_PIPELINE = initialize_pipeline(CONFIG["device"], CONFIG["source"])
+    DIARIZATION_PIPELINE = initialize_pipeline(CONFIG["device"], CONFIG["source"], CONFIG["precision"])
     # Loaded now so a live stream need not wait for it (a stream that does joins late). Only live
     # diarization needs it: a failure is retried when a stream connects.
     try:
@@ -225,7 +227,24 @@ async def audio_stream(websocket: WebSocket):
 
 
 def parse_args():
-    return base_parser("Diarization Worker", default_port=8026, source=True).parse_args()
+    parser = base_parser(
+        "Diarization Worker",
+        default_port=8026,
+        source=True,
+        default_device="CPU",
+        device_help="OpenVINO device for the pyannote models (AUTO, CPU, GPU, GPU.1)",
+    )
+    parser.add_argument(
+        "--precision",
+        default=DEFAULT_PRECISION,
+        choices=list(PRECISIONS),
+        help=(
+            "Weights and math of the pyannote models: auto (default) picks fp32 on a CPU, where "
+            "FP16 is no faster, and fp16 elsewhere (2.4x faster than fp32 on a GPU); for AUTO, on "
+            "the device OpenVINO selects. fp32 matches PyTorch exactly."
+        ),
+    )
+    return parser.parse_args()
 
 
 def main():
@@ -233,8 +252,9 @@ def main():
 
     args = parse_args()
     CONFIG["port"] = args.port
-    CONFIG["device"] = args.device.lower()
+    CONFIG["device"] = args.device
     CONFIG["source"] = args.source
+    CONFIG["precision"] = args.precision
 
     serve(app, args)
 

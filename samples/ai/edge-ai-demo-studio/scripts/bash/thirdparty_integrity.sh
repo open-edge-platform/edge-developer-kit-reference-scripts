@@ -186,7 +186,7 @@ install_verified_archive() {
   fi
   rm -f "$archive"
 
-  # An archive holding a single directory (node-v24.22.2-linux-x64/): its contents are the install.
+  # An archive holding a single directory (node-v24.23.0-linux-x64/): its contents are the install.
   local -a entries
   shopt -s dotglob
   entries=("$staging"/*)

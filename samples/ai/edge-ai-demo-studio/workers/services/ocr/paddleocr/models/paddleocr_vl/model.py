@@ -54,7 +54,7 @@ def _ensure_vendor_on_path() -> None:
 # transformers 5 re-derives rotary ``inv_freq`` via ``compute_default_rope_parameters``, which the
 # 4.x-era vendored RotaryEmbedding classes lack. Appended to the remote-code copy only: ``_vendor/``
 # stays byte-identical to upstream so the start scripts can re-fetch it.
-_ROPE_COMPAT_PATCH = '''
+_ROPE_COMPAT_PATCH = """
 
 # --- edge-ai-studio: transformers>=5 compatibility, appended by
 # --- models/paddleocr_vl/model.py (see _ROPE_COMPAT_PATCH there).
@@ -65,17 +65,65 @@ def _compute_default_rope_parameters(self, config, device=None, **kwargs):
 for _rotary in (RotaryEmbedding, Ernie4_5RotaryEmbedding):
     if not hasattr(_rotary, "compute_default_rope_parameters"):
         _rotary.compute_default_rope_parameters = _compute_default_rope_parameters
-'''
+"""
+
+_ATTN_MASK_IMPORT = (
+    "\nfrom transformers.modeling_attn_mask_utils import AttentionMaskConverter\n"
+)
+_ATTN_MASK_COMPAT_IMPORT = """
+try:
+    from transformers.modeling_attn_mask_utils import AttentionMaskConverter
+except ImportError:  # edge-ai-studio: transformers>=5.24, see models/paddleocr_vl/model.py
+    from transformers.utils.import_utils import is_tracing as _is_tracing
+
+    class AttentionMaskConverter:
+        @staticmethod
+        def _unmask_unattended(expanded_mask, min_dtype):
+            if expanded_mask.dtype == torch.bool:
+                raise ValueError(
+                    "AttentionMaskConverter._unmask_unattended expects a float `expanded_mask`, "
+                    "got a BoolTensor."
+                )
+            return expanded_mask.mul(
+                ~torch.all(expanded_mask == min_dtype, dim=-1, keepdim=True)
+            )
+
+        @staticmethod
+        def _ignore_causal_mask_sdpa(
+            attention_mask,
+            inputs_embeds,
+            past_key_values_length,
+            sliding_window=None,
+            is_training=False,
+        ):
+            query_length = inputs_embeds.shape[1]
+            key_value_length = query_length + past_key_values_length
+            is_tracing_ = _is_tracing(inputs_embeds)
+            ignore_causal_mask = False
+            if attention_mask is None:
+                if (
+                    (is_training or not is_tracing_)
+                    and (query_length == 1 or key_value_length == query_length)
+                    and (sliding_window is None or key_value_length < sliding_window)
+                ):
+                    ignore_causal_mask = True
+            elif sliding_window is None or key_value_length < sliding_window:
+                if len(attention_mask.shape) == 4:
+                    return False
+                elif not is_tracing_ and torch.all(attention_mask == 1):
+                    if query_length == 1 or key_value_length == query_length:
+                        ignore_causal_mask = True
+            return ignore_causal_mask
+"""
 
 
 def _install_vendor_file(fname: str, dest_dir: Path) -> None:
     """Copy a vendored helper into ``dest_dir``, patched for transformers 5."""
     source = (_VENDOR_DIR / fname).read_text(encoding="utf-8")
-    if (
-        fname == "modeling_paddleocr_vl.py"
-        and "compute_default_rope_parameters" not in source
-    ):
-        source += _ROPE_COMPAT_PATCH
+    if fname == "modeling_paddleocr_vl.py":
+        if "compute_default_rope_parameters" not in source:
+            source += _ROPE_COMPAT_PATCH
+        source = source.replace(_ATTN_MASK_IMPORT, _ATTN_MASK_COMPAT_IMPORT)
     (dest_dir / fname).write_text(source, encoding="utf-8")
 
 
@@ -120,6 +168,55 @@ def _shim_prefill_cache(wrapper: Any) -> None:
     wrapper._eas_prefill_shimmed = True
 
 
+def _shim_generation_inputs(wrapper: Any) -> None:
+    """Hand the vendored OV wrapper the generation inputs transformers 5.24 stopped passing.
+
+    5.24 renamed the generation cache kwarg ``past_key_values`` to ``cache`` and drops an all-ones
+    ``attention_mask`` from ``generate``. The wrapper tells decode from prefill by
+    ``past_key_values`` and feeds the stateful LLM a mask covering past plus new tokens, so map the
+    one back and rebuild the other. Apply after ``_shim_prefill_cache``, which then still withholds
+    the cache on the first pass. Older transformers pass both, so nothing changes there. Idempotent.
+    """
+    if getattr(wrapper, "_eas_generation_inputs_shimmed", False):
+        return
+
+    prepare = wrapper.prepare_inputs_for_generation
+
+    @functools.wraps(prepare)
+    def prepare_with_cache_and_mask(
+        self: Any,
+        input_ids: Any,
+        past_key_values: Any = None,
+        attention_mask: Any = None,
+        inputs_embeds: Any = None,
+        **kwargs: Any,
+    ) -> Any:
+        cache = kwargs.pop("cache", None)
+        if past_key_values is None:
+            past_key_values = cache
+        if attention_mask is None:
+            import torch
+
+            if self.past_len is None:  # prefill: the whole prompt, as embeddings
+                prompt = inputs_embeds if inputs_embeds is not None else input_ids
+                batch, length = prompt.shape[:2]
+            else:
+                batch = input_ids.shape[0]
+                length = self.past_len + (kwargs.get("next_sequence_length") or 1)
+            attention_mask = torch.ones((batch, length), dtype=torch.long)
+        return prepare(
+            self,
+            input_ids,
+            past_key_values=past_key_values,
+            attention_mask=attention_mask,
+            inputs_embeds=inputs_embeds,
+            **kwargs,
+        )
+
+    wrapper.prepare_inputs_for_generation = prepare_with_cache_and_mask
+    wrapper._eas_generation_inputs_shimmed = True
+
+
 def _shim_rope_default() -> None:
     """Restore the 'default' RoPE init removed in transformers 5, verbatim from 4.x.
 
@@ -145,8 +242,9 @@ def _shim_rope_default() -> None:
             inv_freq = 1.0 / (
                 base
                 ** (
-                    torch.arange(0, dim, 2, dtype=torch.int64)
-                    .to(device=device, dtype=torch.float)
+                    torch.arange(0, dim, 2, dtype=torch.int64).to(
+                        device=device, dtype=torch.float
+                    )
                     / dim
                 )
             )
@@ -164,9 +262,7 @@ def _shim_rope_default() -> None:
         if not hasattr(DynamicCache, "to_legacy_cache"):
 
             def _to_legacy_cache(self):
-                return tuple(
-                    (layer.keys, layer.values) for layer in self.layers
-                )
+                return tuple((layer.keys, layer.values) for layer in self.layers)
 
             DynamicCache.to_legacy_cache = _to_legacy_cache
 
@@ -323,6 +419,7 @@ class PaddleOCRVLModel(BaseOCRModel):
                 lambda self, experts_implementation: None
             )
         _shim_prefill_cache(wrapper)
+        _shim_generation_inputs(wrapper)
 
         if not self._ir_ready():
             # _convert() writes straight into _cache_dir, so serialise across processes and
@@ -412,7 +509,9 @@ class PaddleOCRVLModel(BaseOCRModel):
 
     def _download_snapshot(self) -> Path:
         """Fetch the source model, trying HuggingFace then ModelScope."""
-        local_dir = MODELS_DIR / "paddleocr_vl" / "_source" / self.model_id.replace("/", "__")
+        local_dir = (
+            MODELS_DIR / "paddleocr_vl" / "_source" / self.model_id.replace("/", "__")
+        )
         try:
             return fetch_snapshot(self.model_id, local_dir, source="huggingface")
         except ModelDownloadError as hf_exc:

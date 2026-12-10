@@ -3,7 +3,7 @@
 
 'use client'
 
-import { Clock, Loader, Mic, Square, Upload } from 'lucide-react'
+import { Clock, Mic, Square, Upload } from 'lucide-react'
 import { TruncatedText } from '@/components/common/truncated-text'
 import { UploadButton } from '@/components/common/upload-button'
 import { Badge } from '@/components/ui/badge'
@@ -43,6 +43,7 @@ export function SessionActions({
   onStopRecording,
   onUploadAudio,
   onGenerateReport,
+  onStopReport,
   isGeneratingReport,
   isAnyReportGenerating,
   className,
@@ -56,6 +57,8 @@ export function SessionActions({
   onStopRecording: () => void
   onUploadAudio: (file: File) => void
   onGenerateReport: () => void
+  /** Ends this session's report mid-write, discarding the partial text. */
+  onStopReport: () => void
   /** This session's report is being written. */
   isGeneratingReport: boolean
   /** Some session's report is being written (one at a time). */
@@ -108,15 +111,20 @@ export function SessionActions({
             size="sm"
             variant="outline"
             disabled={session.transcripts.length === 0}
-            {...busyProps(
-              isProcessing || isAnyReportGenerating,
-              onGenerateReport,
-            )}
+            {...(isGeneratingReport
+              ? { onClick: onStopReport }
+              : busyProps(
+                  isProcessing || isAnyReportGenerating,
+                  onGenerateReport,
+                ))}
           >
             {isGeneratingReport && (
-              <Loader className="h-3.5 w-3.5 animate-spin" aria-hidden />
+              <Square
+                className="text-destructive h-3.5 w-3.5 fill-current"
+                aria-hidden
+              />
             )}
-            Generate report
+            {isGeneratingReport ? 'Stop report' : 'Generate report'}
           </Button>
         </div>
       )}

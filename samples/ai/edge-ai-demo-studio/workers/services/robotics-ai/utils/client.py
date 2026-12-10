@@ -4,16 +4,16 @@
 import time
 import base64
 import logging
-import httpx
 import requests
-from openai import OpenAI
+from openai import OpenAI, Timeout
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 # Unstreamed VLM calls go through the app proxy, which gives up after 300 s: wait as long, and
-# never retry, since an SDK retry after a proxy 504 re-runs the whole generation.
-LLM_TIMEOUT = httpx.Timeout(300.0, connect=10.0)
+# never retry, since an SDK retry after a proxy 504 re-runs the whole generation. openai's own
+# Timeout: newer SDKs run on httpx2 and reject an httpx.Timeout.
+LLM_TIMEOUT = Timeout(300.0, connect=10.0)
 LLM_MAX_RETRIES = 0
 
 

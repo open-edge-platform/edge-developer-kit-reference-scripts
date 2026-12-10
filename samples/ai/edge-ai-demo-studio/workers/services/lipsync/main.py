@@ -11,7 +11,7 @@ import av
 import re
 from contextlib import asynccontextmanager
 
-from model_downloader import fetch_snapshot
+from model_downloader import fetch_snapshot, fetch_url
 from uuid import uuid4
 from aiortc import (
     RTCPeerConnection,
@@ -80,6 +80,11 @@ from worker_common import (
     watch_status,
 )
 
+from modules.base.avatar import (
+    SUBTITLE_FONT_PATH,
+    SUBTITLE_FONT_SHA256,
+    SUBTITLE_FONT_URL,
+)
 from modules.base.logger import getLogger
 from modules.base.tts import warm_up_resampler
 from modules.webrtc_avatar import WebRTCAvatar
@@ -257,6 +262,11 @@ def download_wav2lip_checkpoint(source: str):
         allow_patterns=["checkpoints/wav2lipv2.pth"],
     )
     getLogger(__name__).info("Wav2Lip models ready.")
+
+
+def ensure_subtitle_font():
+    """Fetch the text overlay font into the shared models root once; later starts reuse it."""
+    fetch_url(SUBTITLE_FONT_URL, dest=SUBTITLE_FONT_PATH, sha256=SUBTITLE_FONT_SHA256)
 
 
 def ensure_openvino_model():
@@ -639,6 +649,7 @@ def _migrate_legacy_models():
 def initialize_models(args):
     _migrate_legacy_models()
     warm_up_resampler()
+    ensure_subtitle_font()
 
     if get_avatar_type(args) == "musetalk":
         initialize_musetalk_models(args)

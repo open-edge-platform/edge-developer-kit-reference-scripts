@@ -24,3 +24,12 @@ model is already converted to OpenVINO IR, without starting the worker:
   `<repo>/models/musetalk/whisper/preprocessor_config.json`.
 
 See the script's header comment for the exact file list.
+
+## Text overlay font
+
+The text overlay uses Noto Sans CJK (SIL Open Font License 1.1), which covers
+every overlay language including Korean. The worker fetches it on startup from
+the pinned `notofonts/noto-cjk` `Sans2.004` release into
+`<repo>/models/fonts/NotoSansCJK-Regular.ttc` (19 MB, checked against its
+SHA-256), so only the first start needs the network. The repository does not
+ship a font.

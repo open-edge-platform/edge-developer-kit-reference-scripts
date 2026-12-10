@@ -167,7 +167,7 @@ function Install-VerifiedArchive {
         Expand-Archive -LiteralPath $archive -DestinationPath $staging -Force -ErrorAction Stop
         Remove-Item -LiteralPath $archive -Force
 
-        # A zip holding a single directory (node-v24.22.2-win-x64\): its contents are the install.
+        # A zip holding a single directory (node-v24.23.0-win-x64\): its contents are the install.
         $entries = @(Get-ChildItem -LiteralPath $staging -Force)
         if ($entries.Count -eq 1 -and $entries[0].PSIsContainer) {
             $wrapper = "$staging.wrapper"

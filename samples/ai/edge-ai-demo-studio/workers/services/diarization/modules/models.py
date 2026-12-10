@@ -7,16 +7,18 @@ import logging
 import os
 from pathlib import Path
 
-import torch
 from model_downloader import fetch_snapshot
+from worker_common import normalize_openvino_device, project_root, use_shared_hf_cache
 
-from worker_common import project_root, use_shared_hf_cache
+from modules.ov_pyannote import DEFAULT_PRECISION, accelerate_pipeline
 
 logger = logging.getLogger("uvicorn.error")
 
 DIARIZATION_MODEL_ID = "pyannote/speaker-diarization-community-1"
 
 MODELSCOPE_DOMAIN = "www.modelscope.cn"
+
+SUPPORTED_DEVICES = ("AUTO", "CPU", "GPU")
 
 
 def get_model_directory(source: str = "huggingface") -> str:
@@ -44,8 +46,23 @@ def download_pipeline(
     return str(fetch_snapshot(model_id, local_dir, source=source, token=token))
 
 
-def initialize_pipeline(device: str, source: str):
-    """Load and return the pyannote speaker diarization pipeline.
+def resolve_device(device: str | None) -> str:
+    """The OpenVINO device for ``--device``.
+
+    ``xpu``/``xpu:N`` (the former PyTorch backend's) become ``AUTO``, which prefers a discrete GPU as
+    XPU did: torch's XPU indices do not match OpenVINO's ``GPU.N`` (``GPU.0`` is often the iGPU).
+    """
+    value = (device or "").strip()
+    if value.lower().startswith("xpu"):
+        logger.warning("Device '%s' is from the PyTorch backend; using OpenVINO AUTO.", value)
+        value = "AUTO"
+    return normalize_openvino_device(value, supported=SUPPORTED_DEVICES, default="AUTO")
+
+
+def initialize_pipeline(device: str, source: str, precision: str = DEFAULT_PRECISION):
+    """Load the pyannote speaker diarization pipeline, its networks on OpenVINO ``device``.
+
+    ``precision`` is ``auto``, ``fp16`` or ``fp32`` (``modules.ov_pyannote``).
 
     Raises on any failure so the worker process exits during startup.
     """
@@ -71,23 +88,14 @@ def initialize_pipeline(device: str, source: str):
     # Deferred import: HF_HOME must be set before huggingface_hub is imported
     from pyannote.audio import Pipeline
 
-    device_str = device.lower()
-    use_xpu = device_str.startswith("xpu")
-    if use_xpu and not torch.xpu.is_available():
-        raise RuntimeError(
-            "Device '%s' was requested but no XPU device is available. "
-            "Ensure intel_extension_for_pytorch is installed and an Intel XPU "
-            "device is present, or switch to a supported device." % device_str
-        )
+    ov_device = resolve_device(device)
 
     logger.info(
         "Loading diarization pipeline (%s) from %s...", DIARIZATION_MODEL_ID, source
     )
     pipeline = Pipeline.from_pretrained(pipeline_ref, **use_auth)
 
-    if use_xpu:
-        pipeline.to(torch.device(device_str))
-        logger.info("Using Intel XPU device '%s' for diarization pipeline.", device_str)
+    accelerate_pipeline(pipeline, Path(pipeline_ref), ov_device, precision)
 
     logger.info("Diarization pipeline loaded successfully.")
     return pipeline

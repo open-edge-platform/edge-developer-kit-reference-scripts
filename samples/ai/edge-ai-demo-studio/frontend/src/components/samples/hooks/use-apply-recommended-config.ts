@@ -19,15 +19,23 @@ import {
 } from '@/hooks/use-services'
 import { getErrorMessage } from '@/lib/errors'
 import { uniqueInstanceLabel } from '@/lib/instances/instances'
+import { metadataFieldsFor } from '@/lib/instances/service-metadata'
 import { addInstanceAvailability } from '@/lib/instances/service-presentation'
+import type { Service as PayloadService } from '@/payload-types'
 import type { ResolvedRecommendation } from '@/samples/types'
 import { getServiceById } from '@/services/registry'
 
 /** One setting the recommendation would change on the target instance. */
 export interface RecommendedChange {
-  label: 'Device' | 'Model' | 'Backend' | 'Quantization'
+  /** `Device`, `Model`, `Backend`, `Quantization`, or a metadata key's label. */
+  label: string
   from: string | undefined
   to: string
+}
+
+/** Change labels of the metadata keys a recommendation can pin; others show the bare key. */
+const METADATA_CHANGE_LABELS: Record<string, string> = {
+  sttBackend: 'STT backend',
 }
 
 interface RecommendedModelConfig {
@@ -37,6 +45,8 @@ interface RecommendedModelConfig {
   quant?: string
   /** `multimodal` for a vision model. */
   type?: string
+  /** Merged into the instance's metadata. */
+  metadata?: Record<string, string | number | boolean>
 }
 
 /** Onto the existing instance (`update`), or onto a new one next to it (`create`). */
@@ -69,6 +79,8 @@ export interface RecommendedApplyPlan {
   willRestart: boolean
   /** Nothing can be applied: status unknown, or no device/model to write. */
   blocked?: string
+  /** What else changes with it, e.g. a switch to another backend. */
+  warning?: string
   /** The full model for a PATCH or a copy of `target`; only the recommended fields for a first instance. */
   config?: RecommendedModelConfig
 }
@@ -104,6 +116,27 @@ function createChanges(cfg: ResolvedRecommendation): RecommendedChange[] {
   return changes
 }
 
+/** The pinned metadata keys whose value differs from the instance's (or the key's default). */
+function metadataChanges(
+  cfg: ResolvedRecommendation,
+  metadata: PayloadService['metadata'] | undefined,
+): RecommendedChange[] {
+  if (!cfg.metadata) return []
+  const fields = metadataFieldsFor(cfg.serviceId)
+  const current = (metadata ?? {}) as Record<string, unknown>
+  return Object.entries(cfg.metadata).flatMap(([key, value]) => {
+    const from = current[key] ?? fields[key]?.default
+    if (from === value) return []
+    return [
+      {
+        label: METADATA_CHANGE_LABELS[key] ?? key,
+        from: from === undefined || from === null ? undefined : String(from),
+        to: String(value),
+      },
+    ]
+  })
+}
+
 /** What applying one recommendation would do to the instance the sample uses. */
 function planRecommendation(
   cfg: ResolvedRecommendation,
@@ -130,13 +163,14 @@ function planRecommendation(
     return {
       ...base,
       create: true,
-      changes: createChanges(cfg),
+      changes: [...createChanges(cfg), ...metadataChanges(cfg, undefined)],
       config: {
         ...(cfg.model ? { name: cfg.model } : {}),
         ...(cfg.device ? { device: cfg.device } : {}),
         ...(cfg.backend ? { backend: cfg.backend } : {}),
         ...(cfg.quant ? { quant: cfg.quant } : {}),
         ...(cfg.modelType ? { type: cfg.modelType } : {}),
+        ...(cfg.metadata ? { metadata: cfg.metadata } : {}),
       },
     }
   }
@@ -171,6 +205,8 @@ function planRecommendation(
       from: target.currentQuant,
       to: quant,
     })
+  const metadataChanged = metadataChanges(cfg, target.metadata)
+  changes.push(...metadataChanged)
 
   const noop = changes.length === 0
   const update: RecommendedApplyPlan = {
@@ -178,12 +214,17 @@ function planRecommendation(
     changes,
     noop,
     willRestart: !noop && target.status === 'online',
+    ...(metadataChanged.length > 0 &&
+      cfg.metadataWarning && { warning: cfg.metadataWarning }),
     config: {
       name: modelName,
       device,
       ...(backend ? { backend } : {}),
       ...(quant ? { quant } : {}),
       ...(type ? { type } : {}),
+      ...(metadataChanged.length > 0 && cfg.metadata
+        ? { metadata: cfg.metadata }
+        : {}),
     },
   }
   if (noop || !staticService?.multiInstance || !canBind) return update
@@ -281,11 +322,12 @@ async function createInstanceFromPlan(
     return undefined
   }
   const complete = model.name && model.device && model.backend
+  const { metadata, ...picks } = model
   await createInstance(
     {
       type: plan.serviceId,
       label: plan.name,
-      ...(complete ? { config: model } : { model }),
+      ...(complete ? { config: model } : { model: picks, metadata }),
     },
     'Failed to add the service',
   )

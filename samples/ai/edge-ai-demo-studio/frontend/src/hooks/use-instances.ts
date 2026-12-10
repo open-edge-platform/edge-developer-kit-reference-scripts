@@ -30,6 +30,8 @@ export interface CreateInstanceInput {
   config?: ServiceConfigUpdate
   /** Merged over the seeded (or copied) model; on another backend it must name both `name` and `device`. */
   model?: Pick<ServiceConfigUpdate, 'name' | 'device' | 'backend' | 'quant'>
+  /** The new instance's metadata, in place of the seeded (or copied) one. */
+  metadata?: Record<string, unknown>
   autostart?: boolean
 }
 

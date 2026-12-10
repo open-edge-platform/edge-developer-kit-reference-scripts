@@ -3,18 +3,18 @@
 
 import type { ServiceConfig } from '@/types/common'
 
-const DIARIZATION_DEVICES = ['CPU', 'XPU']
+const DIARIZATION_DEVICES = ['CPU', 'AUTO', 'GPU']
 
 export const serviceConfig: ServiceConfig = {
   supportsCustomModel: false,
+  availableWeightFormats: ['auto', 'fp16', 'fp32'],
+  defaultWeightFormat: 'auto',
   availableModels: [
     {
       value: 'pyannote/speaker-diarization-community-1',
       label: 'pyannote Speaker Diarization Community-1',
       availableDevices: DIARIZATION_DEVICES,
-      // PyTorch weights, run as they are.
-      availableWeightFormats: ['fp32'],
-      backend: 'pytorch',
+      backend: 'openvino',
       gated: ['huggingface'],
     },
   ],
