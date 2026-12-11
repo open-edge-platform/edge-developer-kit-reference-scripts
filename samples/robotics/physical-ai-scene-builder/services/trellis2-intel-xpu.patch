@@ -197,7 +197,7 @@ index 77c71c1..ab63f94 100644
          voxel_size,
          grid_range,
 diff --git a/o-voxel/o_voxel/postprocess.py b/o-voxel/o_voxel/postprocess.py
-index 1ce8227..ff1ed7a 100644
+index 1ce8227..a83c0fe 100644
 --- a/o-voxel/o_voxel/postprocess.py
 +++ b/o-voxel/o_voxel/postprocess.py
 @@ -181,8 +181,15 @@ def to_glb(
@@ -314,10 +314,10 @@ index 0000000..e092f9f
 \ No newline at end of file
 diff --git a/test_postprocess.py b/test_postprocess.py
 new file mode 100644
-index 0000000..dcc7b39
+index 0000000..2c76a08
 --- /dev/null
 +++ b/test_postprocess.py
-@@ -0,0 +1,55 @@
+@@ -0,0 +1,56 @@
 +# Copyright (C) 2026 Intel Corporation
 +# SPDX-License-Identifier: Apache-2.0
 +
@@ -356,8 +356,9 @@ index 0000000..dcc7b39
 +                coords.tofile(stream)
 +                pbr.tofile(stream)
 +            subprocess.run(
-+                [str(BINARY), str(dump), str(source), "--faces", "500000",
-+                 "--atlas", "4096", "--simulation-output", str(simulation)],
++                [str(BINARY), str(dump), str(source), "--faces", "200000",
++                 "--atlas", "4096", "--simulation-output", str(simulation),
++                 "--simulation-faces", "5000"],
 +                check=True, timeout=180, capture_output=True,
 +            )
 +            original = trimesh.load(source, force="mesh")
@@ -472,6 +473,54 @@ index 0000000..8e9d9bf
 +Mesh dual_grid_to_mesh(const ShapeOut& so);
 +
 +} // namespace trellis
+diff --git a/trellis.cpp/include/gpu_backend.h b/trellis.cpp/include/gpu_backend.h
+new file mode 100644
+index 0000000..f0ce404
+--- /dev/null
++++ b/trellis.cpp/include/gpu_backend.h
+@@ -0,0 +1,42 @@
++// Optional GPU backend: dlopen()s libcumesh_sycl.so (services/cumesh-sycl). Every call returns false when the
++// library or a GPU is missing, so callers fall back to the CPU path. TRELLIS_GPU=0 disables it.
++#pragma once
++#include <cstdint>
++#include <memory>
++#include <vector>
++
++#include "uv_bake.h"
++#include "dual_grid.h"
++
++namespace trellis {
++namespace gpu {
++
++bool available();
++
++// Drops degenerate faces and orients windings consistently; `flipped` is the number of faces flipped.
++bool clean_mesh(std::vector<int32_t>& faces, int* flipped);
++
++// QEM edge-collapse decimation; false when unavailable or failed (outputs untouched).
++bool decimate_qem(const std::vector<float>& verts, int V, const std::vector<int32_t>& faces, int F,
++                  int target_faces, std::vector<float>& out_verts, std::vector<int32_t>& out_faces,
++                  int* rounds, float* thresh);
++
++// Device-resident triangle BVH over (verts, faces); null when unavailable.
++std::shared_ptr<void> bvh_build(const std::vector<float>& verts, const std::vector<int32_t>& faces);
++
++// GPU UV unwrap + voxel bake. False when unavailable, when the mesh does not fit the atlas, or on failure.
++bool uv_bake(const std::vector<float>& verts, int V, const std::vector<int32_t>& faces, int F, int texsize,
++             const VoxelPbr& vox, BakedMesh& out, int* charts, float* density);
++
++// Narrow-band dual-contouring remesh around the mesh behind `bvh`; false when unavailable, on failure, or when
++// too few voxels are active (`out` untouched).
++bool remesh_dc(const std::shared_ptr<void>& bvh, int res, int band, Mesh& out);
++
++// Merges vertices within `step` in place; false when unavailable or failed (inputs untouched).
++bool weld(std::vector<float>& verts, std::vector<int32_t>& faces, float step, int* new_vertex_count);
++
++// Directed (a<<32|b) edges used by exactly one face.
++bool boundary_edges(const std::vector<int32_t>& faces, std::vector<uint64_t>& edges);
++
++}  // namespace gpu
++}  // namespace trellis
 diff --git a/trellis.cpp/include/mesh_glb.h b/trellis.cpp/include/mesh_glb.h
 new file mode 100644
 index 0000000..5902495
@@ -699,10 +748,10 @@ index 0000000..906fcba
 \ No newline at end of file
 diff --git a/trellis.cpp/include/uv_bake.h b/trellis.cpp/include/uv_bake.h
 new file mode 100644
-index 0000000..fd2df3f
+index 0000000..269b628
 --- /dev/null
 +++ b/trellis.cpp/include/uv_bake.h
-@@ -0,0 +1,134 @@
+@@ -0,0 +1,135 @@
 +// UV unwrap (xatlas) + bake voxel-volume PBR into texture images.
 +#pragma once
 +#include <array>
@@ -738,6 +787,7 @@ index 0000000..fd2df3f
 +    int res = 0;
 +    const TriBvh* snap = nullptr;
 +    bool snap_unconditionally = false;
++    const void* gpu_snap = nullptr;   // device BVH over the same mesh as `snap`, when the GPU backend is active
 +    bool ok() const { return coords && feats && res > 0 && !coords->empty(); }
 +};
 +
@@ -931,10 +981,10 @@ index 0000000..48fcc05
 \ No newline at end of file
 diff --git a/trellis.cpp/src/decimate_qem.cpp b/trellis.cpp/src/decimate_qem.cpp
 new file mode 100644
-index 0000000..194d2f5
+index 0000000..b36d2f9
 --- /dev/null
 +++ b/trellis.cpp/src/decimate_qem.cpp
-@@ -0,0 +1,395 @@
+@@ -0,0 +1,513 @@
 +// CPU port of CuMesh's QEM edge-collapse simplifier (refs/CuMesh/src/simplify.cu +
 +// dtypes.cuh QEM). Faithful to the reference: Garland-Heckbert vertex quadrics, an
 +// edge-collapse cost of QEM(v_new) + lambda_edge_length*|e|^2 + lambda_skinny*skinny*|e|^2
@@ -951,11 +1001,14 @@ index 0000000..194d2f5
 +#include <cstdio>
 +#include <cstdlib>
 +#include <algorithm>
++#include <atomic>
++#include <chrono>
 +#include <limits>
 +#include <stdexcept>
-+#include <unordered_map>
++#include <thread>
 +#include "tri_bvh.h"
 +#include "triangle_intersection.h"
++#include "gpu_backend.h"
 +
 +namespace trellis {
 +
@@ -1003,12 +1056,50 @@ index 0000000..194d2f5
 +
 +inline uint64_t pack_cost(int id, float c) { uint32_t b; std::memcpy(&b, &c, 4); return ((uint64_t)b << 32) | (uint32_t)id; }
 +
++// Runs fn(begin, end) over [0, n) in `grain`-sized chunks on all cores; small n stays on the caller.
++template <class Fn>
++void parallel_for(int64_t n, int64_t grain, Fn&& fn) {
++    const int64_t chunks = (n + grain - 1) / grain;
++    const int64_t threads = std::min<int64_t>(std::max(1u, std::thread::hardware_concurrency()), chunks);
++    if (threads <= 1) { if (n > 0) fn((int64_t)0, n); return; }
++    std::atomic<int64_t> next{0};
++    const auto worker = [&] {
++        for (int64_t c; (c = next.fetch_add(1)) < chunks;) fn(c * grain, std::min(n, (c + 1) * grain));
++    };
++    std::vector<std::thread> pool;
++    for (int64_t i = 1; i < threads; ++i) pool.emplace_back(worker);
++    worker();
++    for (auto& t : pool) t.join();
++}
++
++inline void atomic_min(std::atomic<uint64_t>& slot, uint64_t value) {
++    uint64_t current = slot.load(std::memory_order_relaxed);
++    while (value < current && !slot.compare_exchange_weak(current, value, std::memory_order_relaxed)) {}
++}
++
++// Wall time per simplify_round sub-phase, summed over rounds and printed as [phase] lines.
++enum Phase { PH_CSR, PH_EDGES, PH_QEM, PH_COST, PH_PROPAGATE, PH_WINNERS, PH_COLLAPSE, PH_COMPACT, PH_COUNT };
++const char* const kPhaseNames[PH_COUNT] = {
++    "qem vertex-face adjacency", "qem edge table", "qem vertex quadrics", "qem edge cost",
++    "qem propagate", "qem winner select", "qem collapse apply", "qem compact"};
++struct PhaseClock {
++    double total[PH_COUNT] = {};
++    std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
++    void lap(Phase p) {
++        const auto now = std::chrono::steady_clock::now();
++        total[p] += std::chrono::duration<double>(now - last).count();
++        last = now;
++    }
++    void reset() { last = std::chrono::steady_clock::now(); }
++};
++
 +// One simplify round. Mutates verts (positions of kept vertices) + faces (compacted),
 +// and V/F. Returns nothing; caller reads V/F. Independent-set collapse: an edge collapses
 +// only if it is the strict minimum-cost edge over every face incident to either endpoint,
 +// so no two collapses in a round share a face or vertex (matches the CUDA propagate+own check).
 +void simplify_round(std::vector<float>& verts, int& V, std::vector<int32_t>& faces, int& F,
-+                    float lam_len, float lam_skinny, float thresh) {
++                    float lam_len, float lam_skinny, float thresh, PhaseClock& clock) {
++    clock.reset();
 +    auto vat = [&](int i) -> V3 { return {verts[3*i], verts[3*i+1], verts[3*i+2]}; };
 +    const bool preserve_topology = std::getenv("TRELLIS_QEM_PRESERVE_TOPOLOGY") != nullptr;
 +    const bool collision_guard = std::getenv("TRELLIS_QEM_COLLISION_GUARD") != nullptr;
@@ -1029,26 +1120,55 @@ index 0000000..194d2f5
 +    std::vector<int> v2f(off[V]);
 +    { std::vector<int> cur(off.begin(), off.end() - 1);
 +      for (int f = 0; f < F; ++f) for (int k = 0; k < 3; ++k) { int v = faces[3*f+k]; v2f[cur[v]++] = f; } }
++    clock.lap(PH_CSR);
 +
-+    // unique undirected edges + boundary vertices (edge used by a single face)
-+    std::unordered_map<uint64_t,int> ecount;
-+    ecount.reserve((size_t)F * 2);
-+    auto ekey = [](int a, int b) -> uint64_t { if (a > b) { int t=a; a=b; b=t; } return ((uint64_t)(uint32_t)a << 32) | (uint32_t)b; };
-+    for (int f = 0; f < F; ++f) {
-+        int a = faces[3*f], b = faces[3*f+1], c = faces[3*f+2];
-+        ecount[ekey(a,b)]++; ecount[ekey(b,c)]++; ecount[ekey(c,a)]++;
++    // Unique undirected edges sorted by (low, high) vertex, with face counts; boundary vertices
++    // are those on an edge used by a single face. Built per low vertex so it parallelises.
++    constexpr int64_t kEdgeGrain = 2048;
++    std::vector<std::vector<uint64_t>> chunk_edges((size_t)((V + kEdgeGrain - 1) / kEdgeGrain));
++    std::vector<std::vector<uint8_t>> chunk_counts(chunk_edges.size());
++    parallel_for(V, kEdgeGrain, [&](int64_t begin, int64_t end) {
++        auto& chunk_e = chunk_edges[(size_t)(begin / kEdgeGrain)];
++        auto& chunk_c = chunk_counts[(size_t)(begin / kEdgeGrain)];
++        std::vector<int> higher;
++        for (int a = (int)begin; a < (int)end; ++a) {
++            higher.clear();
++            for (int j = off[a]; j < off[a+1]; ++j) {
++                const int f = v2f[j];
++                for (int k = 0; k < 3; ++k) { const int b = faces[3*f+k]; if (b > a) higher.push_back(b); }
++            }
++            std::sort(higher.begin(), higher.end());
++            for (size_t i = 0; i < higher.size();) {
++                size_t j = i;
++                while (j < higher.size() && higher[j] == higher[i]) ++j;
++                chunk_e.push_back(((uint64_t)(uint32_t)a << 32) | (uint32_t)higher[i]);
++                chunk_c.push_back((uint8_t)std::min<size_t>(j - i, 255));
++                i = j;
++            }
++        }
++    });
++    std::vector<uint64_t> edges;
++    std::vector<uint8_t> ecount;  // faces sharing each edge, saturated at 255
++    {
++        size_t total = 0;
++        for (const auto& c : chunk_edges) total += c.size();
++        edges.reserve(total); ecount.reserve(total);
++        for (size_t c = 0; c < chunk_edges.size(); ++c) {
++            edges.insert(edges.end(), chunk_edges[c].begin(), chunk_edges[c].end());
++            ecount.insert(ecount.end(), chunk_counts[c].begin(), chunk_counts[c].end());
++            std::vector<uint64_t>().swap(chunk_edges[c]);
++            std::vector<uint8_t>().swap(chunk_counts[c]);
++        }
 +    }
 +    std::vector<uint8_t> boundary((size_t)V, 0);
-+    std::vector<uint64_t> edges; edges.reserve(ecount.size());
-+    for (auto& kv : ecount) {
-+        int a = (int)(kv.first >> 32), b = (int)(kv.first & 0xffffffffu);
-+        if (kv.second == 1) { boundary[a] = boundary[b] = 1; }
-+        edges.push_back(kv.first);
-+    }
++    for (size_t t = 0; t < edges.size(); ++t)
++        if (ecount[t] == 1) { boundary[edges[t] >> 32] = 1; boundary[edges[t] & 0xffffffffu] = 1; }
 +    const int E = (int)edges.size();
++    clock.lap(PH_EDGES);
 +
 +    auto valid_link = [&](int a, int b, uint64_t key) {
-+        if (ecount.at(key) != 2) return false;
++        const auto found = std::lower_bound(edges.begin(), edges.end(), key);
++        if (found == edges.end() || *found != key || ecount[(size_t)(found - edges.begin())] != 2) return false;
 +        auto neighbors = [&](int vertex) {
 +            std::vector<int> result;
 +            result.reserve((size_t)(off[vertex+1] - off[vertex]) * 2);
@@ -1077,17 +1197,20 @@ index 0000000..194d2f5
 +
 +    // per-vertex QEM = sum of incident face plane quadrics (normalized normals)
 +    std::vector<QEM> qem((size_t)V);
-+    for (int i = 0; i < V; ++i) {
-+        qem[i].zero();
-+        for (int j = off[i]; j < off[i+1]; ++j) {
-+            int f = v2f[j];
-+            V3 a = vat(faces[3*f]), b = vat(faces[3*f+1]), c = vat(faces[3*f+2]);
-+            V3 n = cross(sub(b,a), sub(c,a));
-+            float ln = std::sqrt(nrm2(n));
-+            if (ln > 1e-20f) { n.x/=ln; n.y/=ln; n.z/=ln; }
-+            qem[i].add_plane(n.x, n.y, n.z, -dot(n, a));
++    parallel_for(V, 4096, [&](int64_t begin, int64_t end) {
++        for (int i = (int)begin; i < (int)end; ++i) {
++            qem[i].zero();
++            for (int j = off[i]; j < off[i+1]; ++j) {
++                int f = v2f[j];
++                V3 a = vat(faces[3*f]), b = vat(faces[3*f+1]), c = vat(faces[3*f+2]);
++                V3 n = cross(sub(b,a), sub(c,a));
++                float ln = std::sqrt(nrm2(n));
++                if (ln > 1e-20f) { n.x/=ln; n.y/=ln; n.z/=ln; }
++                qem[i].add_plane(n.x, n.y, n.z, -dot(n, a));
++            }
 +        }
-+    }
++    });
++    clock.lap(PH_QEM);
 +
 +    // shape-metric accumulation over the faces incident to `keep` (skip those that will be
 +    // removed with `other`); returns false if any face flips normal.
@@ -1118,7 +1241,8 @@ index 0000000..194d2f5
 +    // edge collapse cost + collapse target
 +    std::vector<float> cost((size_t)E);
 +    std::vector<V3> vnew((size_t)E);
-+    for (int t = 0; t < E; ++t) {
++    parallel_for(E, 2048, [&](int64_t begin, int64_t end) {
++      for (int t = (int)begin; t < (int)end; ++t) {
 +        int e0 = (int)(edges[t] >> 32), e1 = (int)(edges[t] & 0xffffffffu);
 +        V3 v0 = vat(e0), v1 = vat(e1);
 +        float w0 = 0.5f;
@@ -1142,30 +1266,50 @@ index 0000000..194d2f5
 +            continue;
 +        }
 +        cost[t] = c;
-+    }
++      }
++    });
++    clock.lap(PH_COST);
 +
-+    // propagate each edge's (cost,id) to all faces touching either endpoint (min-reduce)
-+    std::vector<uint64_t> prop((size_t)F, UINT64_MAX);
-+    for (int t = 0; t < E; ++t) {
-+        uint64_t p = pack_cost(t, cost[t]);
-+        int e0 = (int)(edges[t] >> 32), e1 = (int)(edges[t] & 0xffffffffu);
-+        for (int j = off[e0]; j < off[e0+1]; ++j) { int f = v2f[j]; if (p < prop[f]) prop[f] = p; }
-+        for (int j = off[e1]; j < off[e1+1]; ++j) { int f = v2f[j]; if (p < prop[f]) prop[f] = p; }
-+    }
++    // Min (cost,id) over every edge touching a face's three vertices. Taking the min per vertex
++    // first gives the same per-face result as pushing each edge to all faces of both endpoints.
++    std::vector<std::atomic<uint64_t>> vmin((size_t)V);
++    parallel_for(V, 16384, [&](int64_t begin, int64_t end) {
++        for (int64_t i = begin; i < end; ++i) vmin[i].store(UINT64_MAX, std::memory_order_relaxed);
++    });
++    parallel_for(E, 4096, [&](int64_t begin, int64_t end) {
++        for (int t = (int)begin; t < (int)end; ++t) {
++            const uint64_t p = pack_cost(t, cost[t]);
++            atomic_min(vmin[(int)(edges[t] >> 32)], p);
++            atomic_min(vmin[(int)(edges[t] & 0xffffffffu)], p);
++        }
++    });
++    std::vector<uint64_t> prop((size_t)F);
++    parallel_for(F, 16384, [&](int64_t begin, int64_t end) {
++        for (int64_t f = begin; f < end; ++f) {
++            prop[f] = std::min({vmin[faces[3*f]].load(std::memory_order_relaxed),
++                                vmin[faces[3*f+1]].load(std::memory_order_relaxed),
++                                vmin[faces[3*f+2]].load(std::memory_order_relaxed)});
++        }
++    });
++    clock.lap(PH_PROPAGATE);
 +
 +    // collapse edges that win every incident face and are under threshold
 +    std::vector<uint8_t> vdead((size_t)V, 0), fdead((size_t)F, 0);
++    std::vector<uint8_t> wins((size_t)E, 0);
++    parallel_for(E, 4096, [&](int64_t begin, int64_t end) {
++        for (int t = (int)begin; t < (int)end; ++t) {
++            if (!(cost[t] <= thresh)) continue;
++            uint64_t p = pack_cost(t, cost[t]);
++            int e0 = (int)(edges[t] >> 32), e1 = (int)(edges[t] & 0xffffffffu);
++            bool own = true;
++            for (int j = off[e0]; j < off[e0+1] && own; ++j) if (prop[v2f[j]] != p) own = false;
++            for (int j = off[e1]; j < off[e1+1] && own; ++j) if (prop[v2f[j]] != p) own = false;
++            wins[t] = own;
++        }
++    });
 +    std::vector<int> winners;
-+    for (int t = 0; t < E; ++t) {
-+        if (!(cost[t] <= thresh)) continue;
-+        uint64_t p = pack_cost(t, cost[t]);
-+        int e0 = (int)(edges[t] >> 32), e1 = (int)(edges[t] & 0xffffffffu);
-+        bool own = true;
-+        for (int j = off[e0]; j < off[e0+1] && own; ++j) if (prop[v2f[j]] != p) own = false;
-+        for (int j = off[e1]; j < off[e1+1] && own; ++j) if (prop[v2f[j]] != p) own = false;
-+        if (!own) continue;
-+        winners.push_back(t);
-+    }
++    for (int t = 0; t < E; ++t) if (wins[t]) winners.push_back(t);
++    clock.lap(PH_WINNERS);
 +
 +    std::vector<uint8_t> permitted(winners.size(), 1);
 +    if (collision_guard && !winners.empty()) {
@@ -1257,6 +1401,7 @@ index 0000000..194d2f5
 +        for (int j = off[e0]; j < off[e0+1]; ++j) { int f = v2f[j]; int* ff = &faces[3*f]; if (ff[0]==e1||ff[1]==e1||ff[2]==e1) fdead[f] = 1; }
 +        for (int j = off[e1]; j < off[e1+1]; ++j) { int f = v2f[j]; int* ff = &faces[3*f]; for (int k = 0; k < 3; ++k) if (ff[k]==e1) ff[k] = e0; }
 +    }
++    clock.lap(PH_COLLAPSE);
 +
 +    // compact vertices (drop collapsed) + faces (drop deleted/degenerate)
 +    std::vector<int> vmap((size_t)V, -1); int nV = 0;
@@ -1274,6 +1419,7 @@ index 0000000..194d2f5
 +    // old, larger buffer -- reading its size there set F too high and walked past the mesh).
 +    V = nV; F = (int)nf.size() / 3;
 +    verts.swap(nv); faces.swap(nf);
++    clock.lap(PH_COMPACT);
 +}
 +
 +} // namespace
@@ -1287,6 +1433,25 @@ index 0000000..194d2f5
 +    const bool preserve_topology = std::getenv("TRELLIS_QEM_PRESERVE_TOPOLOGY") != nullptr;
 +    const bool bounded_normals = std::getenv("TRELLIS_QEM_MAX_NORMAL_CHANGE_DEG") != nullptr;
 +    const bool collision_guard = std::getenv("TRELLIS_QEM_COLLISION_GUARD") != nullptr;
++
++    // The SYCL path implements only the default configuration; the opt-in guards stay on the CPU.
++    if (!preserve_topology && !bounded_normals && !collision_guard && gpu::available()) {
++        const auto t0 = std::chrono::steady_clock::now();
++        int rounds = 0;
++        float final_thresh = 0.f;
++        std::vector<float> gv;
++        std::vector<int32_t> gf;
++        if (gpu::decimate_qem(in_verts, V0, in_faces, F0, target_faces, gv, gf, &rounds, &final_thresh)) {
++            const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
++            printf("  decimate_qem(target=%d) gpu: V %d->%zu, F %d->%zu (thresh=%.1e, rounds=%d)\n", target_faces, V0,
++                   gv.size() / 3, F0, gf.size() / 3, (double)final_thresh, rounds);
++            printf("  [phase] qem gpu decimate: %.3fs\n", secs);
++            fflush(stdout);
++            ov.swap(gv);
++            of.swap(gf);
++            return;
++        }
++    }
 +
 +#ifdef TRELLIS_HAVE_GPU_DECIMATE
 +    // Run the whole simplification on the GPU when a CUDA/HIP backend is built in; on any
@@ -1307,9 +1472,11 @@ index 0000000..194d2f5
 +
 +    float thresh = 1e-8f;
 +    const float lam_len = 1e-2f, lam_skinny = 1e-3f;
-+    int prevF = F, stalls = 0;
++    int prevF = F, stalls = 0, rounds = 0;
++    PhaseClock clock;
 +    for (int round = 0; round < 400 && F > target_faces; ++round) {
-+        simplify_round(verts, V, faces, F, lam_len, lam_skinny, thresh);
++        ++rounds;
++        simplify_round(verts, V, faces, F, lam_len, lam_skinny, thresh, clock);
 +        if (F <= target_faces) break;
 +        int removed = prevF - F;
 +        if (removed <= 0) { if (++stalls >= 2) { thresh *= 10.0f; stalls = 0; } }
@@ -1325,17 +1492,219 @@ index 0000000..194d2f5
 +    for (int i = 0; i < V; ++i) if (used[i] >= 0) { ov[3*used[i]] = verts[3*i]; ov[3*used[i]+1] = verts[3*i+1]; ov[3*used[i]+2] = verts[3*i+2]; }
 +    of.resize((size_t)F * 3);
 +    for (int f = 0; f < F; ++f) for (int k = 0; k < 3; ++k) of[3*f+k] = used[faces[3*f+k]];
-+    printf("  decimate_qem(target=%d): V %d->%d, F %d->%d (thresh=%.1e)\n", target_faces, V0, nV, F0, F, (double)thresh);
++    printf("  decimate_qem(target=%d): V %d->%d, F %d->%d (thresh=%.1e, rounds=%d)\n", target_faces, V0, nV, F0, F, (double)thresh, rounds);
++    for (int p = 0; p < PH_COUNT; ++p) printf("  [phase] %s: %.3fs\n", kPhaseNames[p], clock.total[p]);
 +    fflush(stdout);
 +}
 +
 +} // namespace trellis
+diff --git a/trellis.cpp/src/gpu_backend.cpp b/trellis.cpp/src/gpu_backend.cpp
+new file mode 100644
+index 0000000..1feb334
+--- /dev/null
++++ b/trellis.cpp/src/gpu_backend.cpp
+@@ -0,0 +1,195 @@
++#include "gpu_backend.h"
++
++#include <dlfcn.h>
++#include <unistd.h>
++
++#include <climits>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <string>
++
++namespace trellis {
++namespace gpu {
++
++namespace {
++
++struct Api {
++    int (*available)() = nullptr;
++    const char* (*device_name)() = nullptr;
++    int (*clean_mesh)(int32_t*, int, int*) = nullptr;
++    int (*decimate_qem)(const float*, int, const int32_t*, int, int, float*, int*, int32_t*, int*, int*,
++                        float*) = nullptr;
++    void* (*bvh_build)(const float*, int, const int32_t*, int) = nullptr;
++    void (*bvh_free)(void*) = nullptr;
++    int (*uv_bake)(const float*, int, const int32_t*, int, int, void*, const int32_t*, const float*, int, int,
++                   float*, float*, int32_t*, uint8_t*, uint8_t*, int*, int*, float*) = nullptr;
++    void* (*remesh_dc)(void*, int, int, int*, int*) = nullptr;
++    int (*remesh_dc_read)(void*, float*, int32_t*) = nullptr;
++    void (*remesh_dc_free)(void*) = nullptr;
++    int (*weld)(float*, int, int32_t*, int, float, int*) = nullptr;
++    int64_t (*boundary_edges)(const int32_t*, int, uint64_t*, int64_t) = nullptr;
++    bool ready = false;
++};
++
++std::string default_library_path() {
++    char exe[PATH_MAX];
++    const ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
++    if (n <= 0) return {};
++    exe[n] = 0;
++    std::string dir(exe);
++    dir.erase(dir.find_last_of('/'));
++    // <services>/trellis2-runtime/trellis.cpp/build-xpu-postprocess -> <services>/cumesh-sycl/build
++    return dir + "/../../../cumesh-sycl/build/libcumesh_sycl.so";
++}
++
++const Api& api() {
++    static const Api loaded = [] {
++        Api a;
++        const char* off = std::getenv("TRELLIS_GPU");
++        if (off && std::strcmp(off, "0") == 0) return a;
++        const char* configured = std::getenv("TRELLIS_CUMESH_SYCL_LIB");
++        const std::string path = configured ? std::string(configured) : default_library_path();
++        if (path.empty()) return a;
++        void* handle = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
++        if (!handle) {
++            std::printf("  [gpu] SYCL backend not loaded (%s); using CPU\n", dlerror());
++            return a;
++        }
++        a.available = reinterpret_cast<int (*)()>(dlsym(handle, "cumesh_sycl_available"));
++        a.device_name = reinterpret_cast<const char* (*)()>(dlsym(handle, "cumesh_sycl_device_name"));
++        a.clean_mesh = reinterpret_cast<int (*)(int32_t*, int, int*)>(dlsym(handle, "cumesh_sycl_clean_mesh"));
++        a.decimate_qem = reinterpret_cast<decltype(a.decimate_qem)>(dlsym(handle, "cumesh_sycl_decimate_qem"));
++        a.bvh_build = reinterpret_cast<decltype(a.bvh_build)>(dlsym(handle, "cumesh_sycl_bvh_build"));
++        a.bvh_free = reinterpret_cast<decltype(a.bvh_free)>(dlsym(handle, "cumesh_sycl_bvh_free"));
++        a.uv_bake = reinterpret_cast<decltype(a.uv_bake)>(dlsym(handle, "cumesh_sycl_uv_bake"));
++        a.remesh_dc = reinterpret_cast<decltype(a.remesh_dc)>(dlsym(handle, "cumesh_sycl_remesh_dc"));
++        a.remesh_dc_read = reinterpret_cast<decltype(a.remesh_dc_read)>(dlsym(handle, "cumesh_sycl_remesh_dc_read"));
++        a.remesh_dc_free = reinterpret_cast<decltype(a.remesh_dc_free)>(dlsym(handle, "cumesh_sycl_remesh_dc_free"));
++        a.weld = reinterpret_cast<decltype(a.weld)>(dlsym(handle, "cumesh_sycl_weld"));
++        a.boundary_edges = reinterpret_cast<decltype(a.boundary_edges)>(dlsym(handle, "cumesh_sycl_boundary_edges"));
++        a.ready = a.available && a.clean_mesh && a.decimate_qem && a.bvh_build && a.bvh_free && a.uv_bake &&
++                  a.remesh_dc && a.remesh_dc_read && a.remesh_dc_free && a.weld && a.boundary_edges && a.available();
++        if (a.ready)
++            std::printf("  [gpu] SYCL backend on %s (%s)\n", a.device_name ? a.device_name() : "GPU", path.c_str());
++        else std::printf("  [gpu] SYCL backend has no usable GPU; using CPU\n");
++        return a;
++    }();
++    return loaded;
++}
++
++}  // namespace
++
++bool available() { return api().ready; }
++
++bool clean_mesh(std::vector<int32_t>& faces, int* flipped) {
++    const Api& a = api();
++    if (!a.ready) return false;
++    const int count = a.clean_mesh(faces.data(), static_cast<int>(faces.size() / 3), flipped);
++    if (count < 0) return false;
++    faces.resize(static_cast<size_t>(count) * 3);
++    return true;
++}
++
++bool decimate_qem(const std::vector<float>& verts, int V, const std::vector<int32_t>& faces, int F,
++                  int target_faces, std::vector<float>& out_verts, std::vector<int32_t>& out_faces,
++                  int* rounds, float* thresh) {
++    const Api& a = api();
++    if (!a.ready) return false;
++    std::vector<float> ov(static_cast<size_t>(V) * 3);
++    std::vector<int32_t> of(static_cast<size_t>(F) * 3);
++    int out_v = 0, out_f = 0;
++    if (a.decimate_qem(verts.data(), V, faces.data(), F, target_faces, ov.data(), &out_v, of.data(), &out_f,
++                       rounds, thresh) != 0)
++        return false;
++    ov.resize(static_cast<size_t>(out_v) * 3);
++    of.resize(static_cast<size_t>(out_f) * 3);
++    out_verts.swap(ov);
++    out_faces.swap(of);
++    return true;
++}
++
++std::shared_ptr<void> bvh_build(const std::vector<float>& verts, const std::vector<int32_t>& faces) {
++    const Api& a = api();
++    if (!a.ready) return nullptr;
++    void* handle = a.bvh_build(verts.data(), static_cast<int>(verts.size() / 3), faces.data(),
++                               static_cast<int>(faces.size() / 3));
++    if (!handle) return nullptr;
++    void (*release)(void*) = a.bvh_free;
++    return std::shared_ptr<void>(handle, [release](void* p) { release(p); });
++}
++
++bool uv_bake(const std::vector<float>& verts, int V, const std::vector<int32_t>& faces, int F, int texsize,
++             const VoxelPbr& vox, BakedMesh& out, int* charts, float* density) {
++    const Api& a = api();
++    if (!a.ready || !vox.ok()) return false;
++    const size_t T = static_cast<size_t>(texsize);
++    BakedMesh result;
++    result.verts.resize(static_cast<size_t>(F) * 9);
++    result.uv.resize(static_cast<size_t>(F) * 6);
++    result.faces.resize(static_cast<size_t>(F) * 3);
++    result.base.resize(T * T * 4);
++    result.mr.resize(T * T * 4);
++    int out_v = 0;
++    const int status = a.uv_bake(verts.data(), V, faces.data(), F, texsize, const_cast<void*>(vox.gpu_snap),
++                                 reinterpret_cast<const int32_t*>(vox.coords->data()), vox.feats->data(),
++                                 static_cast<int>(vox.coords->size()), vox.res, result.verts.data(),
++                                 result.uv.data(), result.faces.data(), result.base.data(), result.mr.data(),
++                                 &out_v, charts, density);
++    if (status != 0) return false;
++    result.verts.resize(static_cast<size_t>(out_v) * 3);
++    result.uv.resize(static_cast<size_t>(out_v) * 2);
++    result.T = texsize;
++    out = std::move(result);
++    return true;
++}
++
++bool remesh_dc(const std::shared_ptr<void>& bvh, int res, int band, Mesh& out) {
++    const Api& a = api();
++    if (!a.ready || !bvh) return false;
++    int v = 0, f = 0;
++    void* result = a.remesh_dc(bvh.get(), res, band, &v, &f);
++    if (!result) return false;
++    Mesh mesh;
++    mesh.verts.resize(static_cast<size_t>(v) * 3);
++    mesh.faces.resize(static_cast<size_t>(f) * 3);
++    const int status = a.remesh_dc_read(result, mesh.verts.data(), mesh.faces.data());
++    a.remesh_dc_free(result);
++    if (status != 0) return false;
++    out = std::move(mesh);
++    return true;
++}
++
++bool weld(std::vector<float>& verts, std::vector<int32_t>& faces, float step, int* new_vertex_count) {
++    const Api& a = api();
++    if (!a.ready || verts.empty() || faces.empty()) return false;
++    std::vector<float> v = verts;
++    std::vector<int32_t> f = faces;
++    int out_v = 0;
++    if (a.weld(v.data(), static_cast<int>(v.size() / 3), f.data(), static_cast<int>(f.size() / 3), step, &out_v) != 0)
++        return false;
++    v.resize(static_cast<size_t>(out_v) * 3);
++    verts.swap(v);
++    faces.swap(f);
++    *new_vertex_count = out_v;
++    return true;
++}
++
++bool boundary_edges(const std::vector<int32_t>& faces, std::vector<uint64_t>& edges) {
++    const Api& a = api();
++    if (!a.ready || faces.empty()) return false;
++    const int count = static_cast<int>(faces.size() / 3);
++    std::vector<uint64_t> result(static_cast<size_t>(count) * 3 / 4 + 1024);
++    int64_t n = a.boundary_edges(faces.data(), count, result.data(), static_cast<int64_t>(result.size()));
++    if (n > static_cast<int64_t>(result.size())) {
++        result.resize(static_cast<size_t>(n));
++        n = a.boundary_edges(faces.data(), count, result.data(), static_cast<int64_t>(result.size()));
++    }
++    if (n < 0) return false;
++    result.resize(static_cast<size_t>(n));
++    edges.swap(result);
++    return true;
++}
++
++}  // namespace gpu
++}  // namespace trellis
 diff --git a/trellis.cpp/src/mesh_glb.cpp b/trellis.cpp/src/mesh_glb.cpp
 new file mode 100644
-index 0000000..f77e308
+index 0000000..4c3e07d
 --- /dev/null
 +++ b/trellis.cpp/src/mesh_glb.cpp
-@@ -0,0 +1,428 @@
+@@ -0,0 +1,431 @@
 +#include "mesh_glb.h"
 +#include <cmath>
 +#include <cstdio>
@@ -1346,6 +1715,7 @@ index 0000000..f77e308
 +#include <vector>
 +#include <algorithm>
 +#include <array>
++#include <thread>
 +#include <unordered_map>
 +
 +#if defined(_WIN32)
@@ -1682,8 +2052,10 @@ index 0000000..f77e308
 +    }
 +#endif
 +    if (!webp) {
++        // The two PNG encodes are independent and dominate the export time.
++        std::thread mr_encoder([&] { stbi_write_png_to_func(png_collect, &pngM, T, T, 4, mr_rgba, T*4); });
 +        stbi_write_png_to_func(png_collect, &pngB, T, T, 4, base_rgba, T*4);
-+        stbi_write_png_to_func(png_collect, &pngM, T, T, 4, mr_rgba, T*4);
++        mr_encoder.join();
 +    }
 +
 +    auto pad4=[](std::vector<uint8_t>&b){ while(b.size()%4) b.push_back(0); };
@@ -1766,14 +2138,15 @@ index 0000000..f77e308
 +} // namespace trellis
 diff --git a/trellis.cpp/src/remesh_dc.cpp b/trellis.cpp/src/remesh_dc.cpp
 new file mode 100644
-index 0000000..1ac1733
+index 0000000..d46ee66
 --- /dev/null
 +++ b/trellis.cpp/src/remesh_dc.cpp
-@@ -0,0 +1,430 @@
+@@ -0,0 +1,445 @@
 +#include "remesh_dc.h"
 +#include "tri_bvh.h"
 +#include <algorithm>
 +#include <atomic>
++#include <chrono>
 +#ifdef _MSC_VER
 +#include <intrin.h>
 +#endif
@@ -1823,6 +2196,13 @@ index 0000000..1ac1733
 +    (void)iV;
 +    Mesh out;
 +    if (iF == 0 || bvh.empty() || res <= 0) return out;
++    auto lap_start = std::chrono::steady_clock::now();
++    const auto lap = [&lap_start](const char* label) {
++        const auto now = std::chrono::steady_clock::now();
++        printf("  [phase] dc %s: %.3fs\n", label, std::chrono::duration<double>(now - lap_start).count());
++        fflush(stdout);
++        lap_start = now;
++    };
 +
 +    // Reference domain: the world cube is inflated by (res+3·band)/res so the
 +    // offset shell never touches the boundary; eps is the offset distance.
@@ -1903,6 +2283,7 @@ index 0000000..1ac1733
 +                for (size_t i = 0; i < cand.size(); ++i) cand[i] |= bits[i];
 +    }
 +
++    lap("candidate cells");
 +    // Active voxels: |UDF(center) - eps| < 0.87*cell (spec 27 §4.1).
 +    std::vector<int> acoord;
 +    {
@@ -1944,6 +2325,7 @@ index 0000000..1ac1733
 +        return out;
 +    }
 +
++    lap("active voxels (UDF)");
 +    std::unordered_map<uint64_t, int> vox;
 +    vox.reserve((size_t)Na * 2);
 +    for (int64_t i = 0; i < Na; ++i) vox.emplace(key3(acoord[3*i], acoord[3*i+1], acoord[3*i+2]), (int)i);
@@ -1959,6 +2341,7 @@ index 0000000..1ac1733
 +                vcoord.push_back(x); vcoord.push_back(y); vcoord.push_back(z);
 +            }
 +        }
++    lap("voxel + vertex hash build");
 +    const int64_t Nv = (int64_t)vcoord.size() / 3;
 +    std::vector<float> fvert((size_t)Nv);
 +    parallel_for(Nv, [&](int64_t b, int64_t e) {
@@ -1973,6 +2356,7 @@ index 0000000..1ac1733
 +            fvert[i] = (h.face >= 0 ? std::sqrt(h.dist2) : eps + 2 * cell) - eps;
 +        }
 +    });
++    lap("grid-vertex UDF");
 +    auto fval = [&](int x, int y, int z) -> float {
 +        auto it = vmap.find(key3(x, y, z));
 +        return it == vmap.end() ? 1e9f : fvert[it->second];
@@ -2095,6 +2479,7 @@ index 0000000..1ac1733
 +        }
 +    });
 +
++    lap("dual vertices");
 +    // Quad assembly per owned crossing edge (spec 27 §4.5); winding from the
 +    // crossing direction. The reference's "planar diagonal" selection is a
 +    // latent no-op upstream (always diagonal q0-q2 unless triangle q0q1q2 is
@@ -2127,6 +2512,7 @@ index 0000000..1ac1733
 +            for (int k = 0; k < 4; ++k) used[q[k]] = 1;
 +        }
 +    }
++    lap("quad assembly");
 +    if (qfaces.empty()) return out;
 +
 +    // Compact used dual vertices; map back to world coordinates.
@@ -2141,6 +2527,7 @@ index 0000000..1ac1733
 +        }
 +    out.faces.resize(qfaces.size());
 +    for (size_t k = 0; k < qfaces.size(); ++k) out.faces[k] = remap[qfaces[k]];
++    lap("compact");
 +
 +    if (std::getenv("TRELLIS_DIAG_DC_AMBIGUITY")) {
 +        int64_t ambiguous = 0;
@@ -2436,16 +2823,17 @@ index 0000000..922c5e7
 +}  // namespace trellis
 diff --git a/trellis.cpp/src/uv_bake.cpp b/trellis.cpp/src/uv_bake.cpp
 new file mode 100644
-index 0000000..716d446
+index 0000000..cc46092
 --- /dev/null
 +++ b/trellis.cpp/src/uv_bake.cpp
-@@ -0,0 +1,1850 @@
+@@ -0,0 +1,1943 @@
 +#include "uv_bake.h"
 +#include "voxel_pbr_sampler.h"
 +#include "xatlas.h"
 +#include "meshoptimizer.h"
 +#include "Simplify.h"
 +#include "tri_bvh.h"
++#include "gpu_backend.h"
 +#include <climits>
 +#include <cstdio>
 +#include <cstdlib>
@@ -2651,6 +3039,14 @@ index 0000000..716d446
 +                colors3->size(), verts.size());
 +        colors3 = nullptr;
 +    }
++    if (!colors3 && gpu::available()) {
++        int merged_v = 0;
++        if (gpu::weld(verts, faces, step, &merged_v)) {
++            const int welded = V - merged_v;
++            if (welded) { printf("  weld: V %d->%d (%d near-duplicates merged, eps=%.2g) [gpu]\n", V, merged_v, welded, step); fflush(stdout); }
++            return welded;
++        }
++    }
 +    const float eps2 = step * step;
 +    auto ckey = [](int64_t x, int64_t y, int64_t z) {
 +        return ((uint64_t)(uint32_t)(int32_t)x << 42) ^ ((uint64_t)(uint32_t)(int32_t)y << 21) ^ (uint64_t)(uint32_t)(int32_t)z;
@@ -2693,7 +3089,7 @@ index 0000000..716d446
 +    return welded;
 +}
 +
-+void clean_mesh(int V, std::vector<int32_t>& faces) {
++static void clean_mesh_cpu(int V, std::vector<int32_t>& faces) {
 +    (void)V;
 +    // 1. drop degenerate faces (a repeated vertex -> zero area, blocks collapse)
 +    {
@@ -2742,6 +3138,27 @@ index 0000000..716d446
 +    int nf = 0;
 +    for (int f = 0; f < F; ++f) if (flip[f]) { std::swap(faces[3*f+1], faces[3*f+2]); ++nf; }
 +    printf("    [clean] faces=%d, flipped %d for consistent winding\n", F, nf);
++    fflush(stdout);
++}
++
++void clean_mesh(int V, std::vector<int32_t>& faces) {
++    if (!gpu::available()) { clean_mesh_cpu(V, faces); return; }
++    const bool verify = std::getenv("TRELLIS_GPU_VERIFY") != nullptr;
++    std::vector<int32_t> reference;
++    if (verify) { reference = faces; clean_mesh_cpu(V, reference); }
++    std::vector<int32_t> input;
++    if (verify) input = faces;
++    int flipped = 0;
++    const auto t0 = std::chrono::steady_clock::now();
++    if (!gpu::clean_mesh(faces, &flipped)) {
++        if (verify) faces = input;
++        clean_mesh_cpu(V, faces);
++        return;
++    }
++    printf("    [clean] gpu faces=%zu, flipped %d for consistent winding (%.3fs)\n", faces.size() / 3, flipped,
++           std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
++    if (verify)
++        printf("    [clean] gpu vs cpu: %s\n", faces == reference ? "identical" : "MISMATCH");
 +    fflush(stdout);
 +}
 +
@@ -3045,6 +3462,15 @@ index 0000000..716d446
 +int fill_holes(std::vector<float>& verts, std::vector<int32_t>& faces, float max_perimeter) {
 +    const size_t F = faces.size() / 3;
 +    if (F == 0) return 0;
++    // rim successor map: boundary edge (u,v) is traversed v->u, so nxt[v] = u
++    std::unordered_map<int,int> nxt;
++    std::vector<uint64_t> gpu_boundary;
++    if (gpu::boundary_edges(faces, gpu_boundary)) {
++        for (const uint64_t d : gpu_boundary) {
++            const int u = (int)(d >> 32), v = (int)(d & 0xFFFFFFFF);
++            if (!nxt.emplace(v, u).second) nxt[v] = INT32_MIN;   // non-manifold junction: poison
++        }
++    } else {
 +    // count undirected edge uses; remember one directed representative
 +    std::unordered_map<uint64_t, std::pair<int,uint64_t>> euse;   // key -> {count, directed (u<<32|v)}
 +    euse.reserve(F * 2);
@@ -3057,13 +3483,12 @@ index 0000000..716d446
 +            ++e.first; e.second = ((uint64_t)(uint32_t)u << 32) | (uint32_t)v;
 +        }
 +    }
-+    // rim successor map: boundary edge (u,v) is traversed v->u, so nxt[v] = u
-+    std::unordered_map<int,int> nxt;
 +    for (auto& kv : euse)
 +        if (kv.second.first == 1) {
 +            const int u = (int)(kv.second.second >> 32), v = (int)(kv.second.second & 0xFFFFFFFF);
 +            if (!nxt.emplace(v, u).second) nxt[v] = INT32_MIN;   // non-manifold junction: poison
 +        }
++    }
 +    int filled = 0;
 +    std::unordered_map<int,char> visited;
 +    std::vector<int> loop;
@@ -3460,9 +3885,31 @@ index 0000000..716d446
 +BakedMesh uv_bake(const std::vector<float>& verts, int V, const std::vector<int32_t>& faces, int F,
 +                  const std::vector<float>& pbr6, int texsize, const VoxelPbr* vox) {
 +    BakedMesh out;
++    auto phase_start = std::chrono::steady_clock::now();
++    const auto phase = [&phase_start](const char* label) {
++        const auto now = std::chrono::steady_clock::now();
++        printf("  [phase] %s: %.3fs\n", label, std::chrono::duration<double>(now - phase_start).count());
++        fflush(stdout);
++        phase_start = now;
++    };
++    if (vox && vox->ok() && gpu::available() && !std::getenv("TRELLIS_GPU_BAKE_OFF")) {
++        int charts = 0;
++        float density = 0.f;
++        if (gpu::uv_bake(verts, V, faces, F, texsize, *vox, out, &charts, &density)) {
++            printf("  uv_bake: gpu atlas %dx%d, %d charts, %.1f texels/unit, Vo=%zu Fo=%d\n", texsize, texsize,
++                   charts, (double)density, out.verts.size() / 3, F);
++            phase("uv_bake gpu total");
++            return out;
++        }
++        out = BakedMesh();
++        phase("uv_bake gpu failed");
++        // Without a CPU tree the caller retries on the CPU path itself.
++        if (!vox->snap) return out;
++    }
 +    std::unique_ptr<VoxSampler> vs;
 +    if (vox && vox->ok()) vs.reset(new VoxSampler(*vox));
 +    const int res = (vox && vox->ok()) ? vox->res : 1024;
++    phase("uv_bake: VoxSampler build");
 +
 +    // --- L1 (soup only, see below): duplicate-face marking. On voxel soup,
 +    // coincident faces create false planar regions and z-fighting geometry. On
@@ -3731,6 +4178,7 @@ index 0000000..716d446
 +    }
 +    printf("  uv_bake: %zu merge clusters\n", clusters.size());
 +    fflush(stdout);
++    phase("uv_bake: component triage + chart clustering");
 +
 +    // Reference add_mesh passes positions only — no normals, no custom epsilon
 +    // (cumesh.py:453-458).
@@ -3769,6 +4217,7 @@ index 0000000..716d446
 +    }
 +    worker.join();
 +    delete done;
++    phase("uv_bake: xatlas ComputeCharts");
 +
 +    // Reference packing (spec 27 §6.3): stock PackOptions — padding 0,
 +    // resolution 0 (xatlas grows a single ~1024² atlas at its own density
@@ -3781,6 +4230,7 @@ index 0000000..716d446
 +    xatlas::PackOptions po;
 +    xatlas::PackCharts(atlas, po);
 +    if (atlas->meshCount == 0 || atlas->width == 0) { xatlas::Destroy(atlas); return out; }
++    phase("uv_bake: xatlas PackCharts");
 +
 +    const int W = (int)atlas->width, H = (int)atlas->height;
 +    const int T = texsize;
@@ -3955,6 +4405,7 @@ index 0000000..716d446
 +        }
 +    }
 +    const int FoAll = (int)out.faces.size() / 3;
++    phase("uv_bake: UV re-index + strip layout");
 +
 +    // --- rasterize into the atlas ---
 +    out.T = T;
@@ -3962,44 +4413,73 @@ index 0000000..716d446
 +    out.mr.assign((size_t)T * T * 4, 0);
 +    std::vector<uint8_t> mask((size_t)T * T, 0);
 +    auto u8 = [](float v){ v = v*255.f; return (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v)); };
++    // Each texel belongs to one row band and sees its faces in index order, so the result matches a serial pass.
++    constexpr int kBandRows = 16;
++    const int nbands = (T + kBandRows - 1) / kBandRows;
++    struct FaceRaster { float px[3], py[3], d; int x0, x1, y0, y1; };
++    std::vector<FaceRaster> fr((size_t)FoAll);
++    std::vector<std::vector<int>> bins((size_t)nbands);
 +    for (int f = 0; f < FoAll; ++f) {
-+        int idx[3] = { (int)out.faces[3*f], (int)out.faces[3*f+1], (int)out.faces[3*f+2] };
-+        float px[3], py[3];
-+        for (int j = 0; j < 3; ++j) { px[j] = out.uv[2*idx[j]] * T; py[j] = out.uv[2*idx[j]+1] * T; }
-+        int x0 = (int)std::floor(std::min({px[0],px[1],px[2]})), x1 = (int)std::ceil(std::max({px[0],px[1],px[2]}));
-+        int y0 = (int)std::floor(std::min({py[0],py[1],py[2]})), y1 = (int)std::ceil(std::max({py[0],py[1],py[2]}));
-+        x0 = std::max(0,x0); y0 = std::max(0,y0); x1 = std::min(T-1,x1); y1 = std::min(T-1,y1);
-+        float d = (py[1]-py[2])*(px[0]-px[2]) + (px[2]-px[1])*(py[0]-py[2]);
-+        if (std::fabs(d) < 1e-9f) continue;
-+        for (int y = y0; y <= y1; ++y) for (int x = x0; x <= x1; ++x) {
-+            float fx = x + 0.5f, fy = y + 0.5f;
-+            float w0 = ((py[1]-py[2])*(fx-px[2]) + (px[2]-px[1])*(fy-py[2]))/d;
-+            float w1 = ((py[2]-py[0])*(fx-px[2]) + (px[0]-px[2])*(fy-py[2]))/d;
-+            float w2 = 1 - w0 - w1;
-+            if (w0 < -0.001f || w1 < -0.001f || w2 < -0.001f) continue;
-+            size_t t = (size_t)y * T + x;
-+            float s[6];
-+            bool have = false;
-+            if (vs) {
-+                float p[3];
-+                for (int a = 0; a < 3; ++a)
-+                    p[a] = w0*out.verts[3*idx[0]+a] + w1*out.verts[3*idx[1]+a] + w2*out.verts[3*idx[2]+a];
-+                have = vs->sample(p, s);
-+            } else if (!pbr6.empty()) {
-+                for (int k = 0; k < 6; ++k)
-+                    s[k] = w0*vp[6*idx[0]+k]+w1*vp[6*idx[1]+k]+w2*vp[6*idx[2]+k];
-+                have = true;
-+            }
-+            if (have) {
-+                out.base[4*t+0]=u8(s[0]); out.base[4*t+1]=u8(s[1]); out.base[4*t+2]=u8(s[2]); out.base[4*t+3]=u8(s[5]);
-+                out.mr[4*t+0]=0; out.mr[4*t+1]=u8(s[4]); out.mr[4*t+2]=u8(s[3]); out.mr[4*t+3]=255;
-+                mask[t] = 1;
++        FaceRaster& r = fr[f];
++        const int idx[3] = { (int)out.faces[3*f], (int)out.faces[3*f+1], (int)out.faces[3*f+2] };
++        for (int j = 0; j < 3; ++j) { r.px[j] = out.uv[2*idx[j]] * T; r.py[j] = out.uv[2*idx[j]+1] * T; }
++        r.x0 = (int)std::floor(std::min({r.px[0],r.px[1],r.px[2]})); r.x1 = (int)std::ceil(std::max({r.px[0],r.px[1],r.px[2]}));
++        r.y0 = (int)std::floor(std::min({r.py[0],r.py[1],r.py[2]})); r.y1 = (int)std::ceil(std::max({r.py[0],r.py[1],r.py[2]}));
++        r.x0 = std::max(0,r.x0); r.y0 = std::max(0,r.y0); r.x1 = std::min(T-1,r.x1); r.y1 = std::min(T-1,r.y1);
++        r.d = (r.py[1]-r.py[2])*(r.px[0]-r.px[2]) + (r.px[2]-r.px[1])*(r.py[0]-r.py[2]);
++        if (std::fabs(r.d) < 1e-9f || r.x0 > r.x1 || r.y0 > r.y1) continue;
++        for (int b = r.y0 / kBandRows; b <= r.y1 / kBandRows; ++b) bins[b].push_back(f);
++    }
++    const auto raster_band = [&](int band) {
++        const int row0 = band * kBandRows, row1 = std::min(T - 1, row0 + kBandRows - 1);
++        for (const int f : bins[band]) {
++            const FaceRaster& r = fr[f];
++            const int idx[3] = { (int)out.faces[3*f], (int)out.faces[3*f+1], (int)out.faces[3*f+2] };
++            const float* px = r.px;
++            const float* py = r.py;
++            const float d = r.d;
++            for (int y = std::max(r.y0, row0); y <= std::min(r.y1, row1); ++y) for (int x = r.x0; x <= r.x1; ++x) {
++                float fx = x + 0.5f, fy = y + 0.5f;
++                float w0 = ((py[1]-py[2])*(fx-px[2]) + (px[2]-px[1])*(fy-py[2]))/d;
++                float w1 = ((py[2]-py[0])*(fx-px[2]) + (px[0]-px[2])*(fy-py[2]))/d;
++                float w2 = 1 - w0 - w1;
++                if (w0 < -0.001f || w1 < -0.001f || w2 < -0.001f) continue;
++                size_t t = (size_t)y * T + x;
++                float s[6];
++                bool have = false;
++                if (vs) {
++                    float p[3];
++                    for (int a = 0; a < 3; ++a)
++                        p[a] = w0*out.verts[3*idx[0]+a] + w1*out.verts[3*idx[1]+a] + w2*out.verts[3*idx[2]+a];
++                    have = vs->sample(p, s);
++                } else if (!pbr6.empty()) {
++                    for (int k = 0; k < 6; ++k)
++                        s[k] = w0*vp[6*idx[0]+k]+w1*vp[6*idx[1]+k]+w2*vp[6*idx[2]+k];
++                    have = true;
++                }
++                if (have) {
++                    out.base[4*t+0]=u8(s[0]); out.base[4*t+1]=u8(s[1]); out.base[4*t+2]=u8(s[2]); out.base[4*t+3]=u8(s[5]);
++                    out.mr[4*t+0]=0; out.mr[4*t+1]=u8(s[4]); out.mr[4*t+2]=u8(s[3]); out.mr[4*t+3]=255;
++                    mask[t] = 1;
++                }
 +            }
 +        }
++    };
++    {
++        std::atomic<int> next_band{0};
++        const unsigned nthreads = std::max(1u, std::min((unsigned)nbands, std::thread::hardware_concurrency()));
++        std::vector<std::thread> pool;
++        for (unsigned i = 0; i < nthreads; ++i)
++            pool.emplace_back([&] {
++                for (int b = next_band.fetch_add(1); b < nbands; b = next_band.fetch_add(1)) raster_band(b);
++            });
++        for (auto& th : pool) th.join();
 +    }
 +    xatlas::Destroy(atlas);
++    phase("uv_bake: rasterize + voxel sampling");
 +
 +    telea_inpaint(out.base, out.mr, mask, T, 3, 1);
++    phase("uv_bake: telea inpaint");
 +    printf("  uv_bake: atlas %dx%d (xatlas %dx%d), Vo=%zu Fo=%d\n", T, T, W, H, out.verts.size()/3, FoAll);
 +    fflush(stdout);
 +    return out;
@@ -4292,10 +4772,10 @@ index 0000000..716d446
 +} // namespace trellis
 diff --git a/trellis.cpp/xpu_postprocess/CMakeLists.txt b/trellis.cpp/xpu_postprocess/CMakeLists.txt
 new file mode 100644
-index 0000000..9f27b00
+index 0000000..b6563e1
 --- /dev/null
 +++ b/trellis.cpp/xpu_postprocess/CMakeLists.txt
-@@ -0,0 +1,46 @@
+@@ -0,0 +1,47 @@
 +cmake_minimum_required(VERSION 3.18)
 +project(trellis_xpu_postprocess LANGUAGES CXX C)
 +
@@ -4333,6 +4813,7 @@ index 0000000..9f27b00
 +  "${TRELLIS_CPP_ROOT}/src/remesh_dc.cpp"
 +  "${TRELLIS_CPP_ROOT}/src/decimate_qem.cpp"
 +  "${TRELLIS_CPP_ROOT}/src/mesh_glb.cpp"
++  "${TRELLIS_CPP_ROOT}/src/gpu_backend.cpp"
 +  "${xatlas_SOURCE_DIR}/source/xatlas/xatlas.cpp"
 +)
 +target_include_directories(trellis-xpu-postprocess PRIVATE
@@ -4341,20 +4822,23 @@ index 0000000..9f27b00
 +  "${xatlas_SOURCE_DIR}/source/xatlas"
 +  "${fqms_SOURCE_DIR}/src.cmd"
 +)
-+target_link_libraries(trellis-xpu-postprocess PRIVATE Threads::Threads meshoptimizer)
++target_link_libraries(trellis-xpu-postprocess PRIVATE Threads::Threads meshoptimizer ${CMAKE_DL_LIBS})
 \ No newline at end of file
 diff --git a/trellis.cpp/xpu_postprocess/main.cpp b/trellis.cpp/xpu_postprocess/main.cpp
 new file mode 100644
-index 0000000..3efd3a0
+index 0000000..0f37378
 --- /dev/null
 +++ b/trellis.cpp/xpu_postprocess/main.cpp
-@@ -0,0 +1,205 @@
+@@ -0,0 +1,273 @@
 +#include "mesh_glb.h"
++#include "gpu_backend.h"
 +#include "remesh_dc.h"
 +#include "tri_bvh.h"
 +#include "uv_bake.h"
 +
++#include <algorithm>
 +#include <array>
++#include <cmath>
 +#include <chrono>
 +#include <cstdint>
 +#include <cstdio>
@@ -4390,7 +4874,7 @@ index 0000000..3efd3a0
 +
 +void usage() {
 +    std::fprintf(stderr,
-+        "usage: trellis-xpu-postprocess input.post output.glb [--faces N] [--atlas N] [--band N] [--simulation-output output.glb]\n");
++        "usage: trellis-xpu-postprocess input.post output.glb [--faces N] [--atlas N] [--band N] [--simulation-output output.glb] [--simulation-faces N]\n");
 +}
 +}  // namespace
 +
@@ -4402,6 +4886,7 @@ index 0000000..3efd3a0
 +    int faces_target = 1000000;
 +    int atlas_size = 4096;
 +    int band = 1;
++    int simulation_faces = 200000;
 +    std::string simulation_output;
 +    for (int i = 3; i < argc; ++i) {
 +        const std::string option = argv[i];
@@ -4417,6 +4902,7 @@ index 0000000..3efd3a0
 +        if (option == "--faces") target = &faces_target;
 +        else if (option == "--atlas") target = &atlas_size;
 +        else if (option == "--band") target = &band;
++        else if (option == "--simulation-faces") target = &simulation_faces;
 +        if (!target || i + 1 >= argc || !parse_nonnegative(argv[++i], *target) ||
 +            (target != &faces_target && *target == 0)) {
 +            usage();
@@ -4465,18 +4951,46 @@ index 0000000..3efd3a0
 +                filled_before, seconds_since(stage));
 +
 +    stage = Clock::now();
-+    trellis::TriBvh source_bvh = trellis::TriBvh::build(
-+        vertices.data(), static_cast<int64_t>(vertices.size() / 3),
-+        faces.data(), static_cast<int64_t>(faces.size() / 3));
++    const std::shared_ptr<void> gpu_source_bvh = trellis::gpu::bvh_build(vertices, faces);
++    // The CPU tree is only needed when a stage cannot run on the GPU.
++    std::unique_ptr<trellis::TriBvh> cpu_bvh;
++    const auto cpu_source_bvh = [&]() -> const trellis::TriBvh& {
++        if (!cpu_bvh)
++            cpu_bvh = std::make_unique<trellis::TriBvh>(trellis::TriBvh::build(
++                vertices.data(), static_cast<int64_t>(vertices.size() / 3),
++                faces.data(), static_cast<int64_t>(faces.size() / 3)));
++        return *cpu_bvh;
++    };
++    if (!gpu_source_bvh) cpu_source_bvh();
 +    std::printf("Built source BVH (%.2fs)\n", seconds_since(stage));
 +
 +    stage = Clock::now();
-+    trellis::Mesh remeshed = trellis::remesh_narrow_band_dc(
-+        vertices.data(), static_cast<int64_t>(vertices.size() / 3),
-+        faces.data(), static_cast<int64_t>(faces.size() / 3), source_bvh,
-+        resolution, band, 0.0f);
++    trellis::Mesh remeshed;
++    const bool gpu_remeshed = gpu_source_bvh && !std::getenv("TRELLIS_REMESH_TETS") &&
++                              !std::getenv("TRELLIS_DIAG_DC_AMBIGUITY") &&
++                              trellis::gpu::remesh_dc(gpu_source_bvh, resolution, band, remeshed);
++    if (!gpu_remeshed)
++        remeshed = trellis::remesh_narrow_band_dc(
++            vertices.data(), static_cast<int64_t>(vertices.size() / 3),
++            faces.data(), static_cast<int64_t>(faces.size() / 3), cpu_source_bvh(),
++            resolution, band, 0.0f);
++    std::printf("  [phase] dc remesh total: %.3fs\n", seconds_since(stage));
++    if (gpu_remeshed && std::getenv("TRELLIS_GPU_VERIFY")) {
++        const trellis::Mesh reference = trellis::remesh_narrow_band_dc(
++            vertices.data(), static_cast<int64_t>(vertices.size() / 3),
++            faces.data(), static_cast<int64_t>(faces.size() / 3), cpu_source_bvh(), resolution, band, 0.0f);
++        float max_delta = 0.f;
++        const bool same_shape = reference.verts.size() == remeshed.verts.size() && reference.faces == remeshed.faces;
++        if (same_shape)
++            for (size_t i = 0; i < reference.verts.size(); ++i)
++                max_delta = std::max(max_delta, std::fabs(reference.verts[i] - remeshed.verts[i]));
++        std::printf("  [gpu] remesh vs cpu: %s, V %d/%d F %d/%d, max vertex delta %.3g\n",
++                    same_shape ? "same topology" : "TOPOLOGY DIFFERS", remeshed.V(), reference.V(),
++                    remeshed.F(), reference.F(), (double)max_delta);
++    }
 +    if (remeshed.F() > 0) {
 +        trellis::clean_mesh(remeshed.V(), remeshed.faces);
++        std::printf("  [phase] dc clean_mesh: %.3fs\n", seconds_since(stage));
 +    } else {
 +        remeshed.verts = vertices;
 +        remeshed.faces = faces;
@@ -4485,25 +4999,43 @@ index 0000000..3efd3a0
 +    std::printf("Dual Contouring: %zu vertices, %zu faces (%.2fs)\n",
 +                remeshed.verts.size() / 3, remeshed.faces.size() / 3, seconds_since(stage));
 +
-+    const auto export_profile = [&](const char* output, int face_limit, int texture_size) {
++    // The first profile's simplified mesh seeds later profiles; decimating from it is far cheaper than from the full remesh.
++    std::vector<float> chain_vertices;
++    std::vector<int32_t> chain_faces;
++    const auto export_profile = [&](const char* profile, const char* output, int face_limit, int texture_size) {
 +        auto stage = Clock::now();
++        auto lap_start = stage;
++        const auto lap = [&](const char* label) {
++            std::printf("  [phase] %s %s: %.3fs\n", profile, label, seconds_since(lap_start));
++            std::fflush(stdout);
++            lap_start = Clock::now();
++        };
++        const bool chained = !chain_faces.empty();
++        const std::vector<float>& source_vertices = chained ? chain_vertices : remeshed.verts;
++        const std::vector<int32_t>& source_faces = chained ? chain_faces : remeshed.faces;
 +        std::vector<float> simplified_vertices;
 +        std::vector<int32_t> simplified_faces;
 +        if (face_limit > 0) {
-+            trellis::decimate_qem(remeshed.verts, static_cast<int>(remeshed.verts.size() / 3),
-+                                  remeshed.faces, static_cast<int>(remeshed.faces.size() / 3),
++            trellis::decimate_qem(source_vertices, static_cast<int>(source_vertices.size() / 3),
++                                  source_faces, static_cast<int>(source_faces.size() / 3),
 +                                  face_limit, simplified_vertices, simplified_faces);
 +        } else {
-+            simplified_vertices = remeshed.verts;
-+            simplified_faces = remeshed.faces;
++            simplified_vertices = source_vertices;
++            simplified_faces = source_faces;
 +        }
++        lap("QEM decimate (first pass)");
 +        trellis::remove_duplicate_faces(simplified_faces);
 +        trellis::clean_mesh(static_cast<int>(simplified_vertices.size() / 3), simplified_faces);
++        lap("remove duplicate faces + clean_mesh");
 +        trellis::repair_non_manifold_edges(simplified_vertices, simplified_faces);
++        lap("repair non-manifold edges");
 +        trellis::drop_small_components_by_area(simplified_vertices, simplified_faces, 1e-5f);
++        lap("drop small components");
 +        trellis::weld_vertices(simplified_vertices, simplified_faces, nullptr,
 +                               1.0f / (resolution * 8.0f));
++        lap("weld vertices");
 +        trellis::fill_holes(simplified_vertices, simplified_faces, 3e-2f);
++        lap("fill holes");
 +        if (face_limit > 0 && simplified_faces.size() / 3 > static_cast<size_t>(face_limit)) {
 +            std::vector<float> limited_vertices;
 +            std::vector<int32_t> limited_faces;
@@ -4512,6 +5044,7 @@ index 0000000..3efd3a0
 +                                  face_limit, limited_vertices, limited_faces);
 +            simplified_vertices = std::move(limited_vertices);
 +            simplified_faces = std::move(limited_faces);
++            lap("QEM decimate (second pass)");
 +        }
 +        if (simplified_faces.empty() ||
 +            (face_limit > 0 && simplified_faces.size() / 3 > static_cast<size_t>(face_limit))) {
@@ -4520,19 +5053,34 @@ index 0000000..3efd3a0
 +        }
 +        std::printf("Simplified mesh: %zu vertices, %zu faces (%.2fs)\n",
 +                    simplified_vertices.size() / 3, simplified_faces.size() / 3, seconds_since(stage));
++        if (!chained) {
++            chain_vertices = simplified_vertices;
++            chain_faces = simplified_faces;
++        }
 +
 +        stage = Clock::now();
-+        const trellis::VoxelPbr voxel_pbr{&coords, &pbr, resolution, &source_bvh, true};
++        trellis::VoxelPbr voxel_pbr{&coords, &pbr, resolution, gpu_source_bvh ? nullptr : &cpu_source_bvh(), true,
++                                    gpu_source_bvh.get()};
 +        const std::vector<float> no_vertex_attributes;
 +        trellis::BakedMesh baked = trellis::uv_bake(
 +            simplified_vertices, static_cast<int>(simplified_vertices.size() / 3),
 +            simplified_faces, static_cast<int>(simplified_faces.size() / 3),
 +            no_vertex_attributes, texture_size, &voxel_pbr);
++        if (!baked.ok() && gpu_source_bvh) {
++            voxel_pbr.snap = &cpu_source_bvh();
++            voxel_pbr.gpu_snap = nullptr;
++            baked = trellis::uv_bake(
++                simplified_vertices, static_cast<int>(simplified_vertices.size() / 3),
++                simplified_faces, static_cast<int>(simplified_faces.size() / 3),
++                no_vertex_attributes, texture_size, &voxel_pbr);
++        }
++        lap("uv_bake total");
 +        if (!baked.ok()) {
 +            baked = trellis::uv_chart_project(
 +                simplified_vertices, static_cast<int>(simplified_vertices.size() / 3),
 +                simplified_faces, static_cast<int>(simplified_faces.size() / 3),
 +                no_vertex_attributes, texture_size, &voxel_pbr);
++            lap("uv_chart_project fallback");
 +        }
 +        if (!baked.ok()) {
 +            std::fprintf(stderr, "UV unwrap and bake failed\n");
@@ -4545,12 +5093,13 @@ index 0000000..3efd3a0
 +            std::fprintf(stderr, "failed to write GLB: %s\n", output);
 +            return false;
 +        }
++        lap("write GLB");
 +        std::printf("Baked %d x %d atlas and wrote %s (%.2fs)\n",
 +                    baked.T, baked.T, output, seconds_since(stage));
 +        return true;
 +    };
-+    if (!export_profile(argv[2], faces_target, atlas_size)) return 1;
-+    if (!simulation_output.empty() && !export_profile(simulation_output.c_str(), 5000, 512))
++    if (!export_profile("main", argv[2], faces_target, atlas_size)) return 1;
++    if (!simulation_output.empty() && !export_profile("simulation", simulation_output.c_str(), simulation_faces, 512))
 +        return 1;
 +    return 0;
 +}
@@ -4621,7 +5170,7 @@ index e2f9b2a..76044e1 100644
      elif config.BACKEND == 'naive':
          if num_all_args == 1:
 diff --git a/trellis2/modules/image_feature_extractor.py b/trellis2/modules/image_feature_extractor.py
-index c3cb515..df13645 100644
+index c3cb515..b3e1ba6 100644
 --- a/trellis2/modules/image_feature_extractor.py
 +++ b/trellis2/modules/image_feature_extractor.py
 @@ -39,6 +39,7 @@ class DinoV2FeatureExtractor:
@@ -4646,7 +5195,7 @@ index c3cb515..df13645 100644
          features = self.model(image, is_training=True)['x_prenorm']
          patchtokens = F.layer_norm(features, features.shape[-1:])
          return patchtokens
-@@ -64,26 +65,30 @@ class DinoV3FeatureExtractor:
+@@ -64,26 +65,29 @@ class DinoV3FeatureExtractor:
          self.model_name = model_name
          self.model = DINOv3ViTModel.from_pretrained(model_name)
          self.model.eval()
@@ -4659,8 +5208,7 @@ index c3cb515..df13645 100644
      def to(self, device):
 -        self.model.to(device)
 +        self._output_device = torch.device(device)
-+        model_device = 'cpu' if self._output_device.type == 'xpu' else self._output_device
-+        self.model.to(model_device)
++        self.model.to(self._output_device)
  
      def cuda(self):
 -        self.model.cuda()
@@ -4681,7 +5229,7 @@ index c3cb515..df13645 100644
              hidden_states = layer_module(
                  hidden_states,
                  position_embeddings=position_embeddings,
-@@ -102,6 +107,7 @@ class DinoV3FeatureExtractor:
+@@ -102,6 +106,7 @@ class DinoV3FeatureExtractor:
          Returns:
              A tensor of shape (B, N, D) where N is the number of patches and D is the feature dimension.
          """
@@ -4689,7 +5237,7 @@ index c3cb515..df13645 100644
          if isinstance(image, torch.Tensor):
              assert image.ndim == 4, "Image tensor should be batched (B, C, H, W)"
          elif isinstance(image, list):
-@@ -109,10 +115,10 @@ class DinoV3FeatureExtractor:
+@@ -109,10 +114,10 @@ class DinoV3FeatureExtractor:
              image = [i.resize((self.image_size, self.image_size), Image.LANCZOS) for i in image]
              image = [np.array(i.convert('RGB')).astype(np.float32) / 255 for i in image]
              image = [torch.from_numpy(i).permute(2, 0, 1).float() for i in image]
@@ -5375,10 +5923,10 @@ index cba3cf8..8517a74 100644
          pred = (self.available_memory * self.target_ratio - b) / (k * input_size)
 diff --git a/trellis2/utils/glb_utils.py b/trellis2/utils/glb_utils.py
 new file mode 100644
-index 0000000..74e63e9
+index 0000000..d725ad8
 --- /dev/null
 +++ b/trellis2/utils/glb_utils.py
-@@ -0,0 +1,202 @@
+@@ -0,0 +1,205 @@
 +from pathlib import Path
 +from collections import defaultdict
 +import os
@@ -5541,8 +6089,8 @@ index 0000000..74e63e9
 +
 +
 +def export_mesh_with_voxel_to_glb(
-+    mesh, output_path, texture_size=4096, max_faces=500_000, remesh_band=1,
-+    simulation_output_path=None,
++    mesh, output_path, texture_size=4096, max_faces=200_000, remesh_band=1,
++    simulation_output_path=None, simulation_faces=200_000,
 +):
 +    """Run TRELLIS.2's native CPU postprocess and bake decoded sparse PBR data."""
 +    import numpy as np
@@ -5558,7 +6106,7 @@ index 0000000..74e63e9
 +    if coords.ndim != 2 or coords.shape[1] != 3 or attributes.shape != (len(coords), 6):
 +        raise ValueError('Sparse PBR coordinates and attributes must have shapes (N, 3) and (N, 6)')
 +    resolution = int(round(1.0 / float(mesh.voxel_size)))
-+    if resolution < 32 or texture_size <= 0 or remesh_band <= 0 or max_faces < 0:
++    if resolution < 32 or texture_size <= 0 or remesh_band <= 0 or max_faces < 0 or simulation_faces <= 0:
 +        raise ValueError('Invalid resolution, texture size, remesh band, or face target')
 +
 +    output_path = Path(output_path).resolve()
@@ -5578,7 +6126,10 @@ index 0000000..74e63e9
 +            '--faces', str(max_faces), '--atlas', str(texture_size), '--band', str(remesh_band),
 +        ]
 +        if simulation_output_path is not None:
-+            command.extend(['--simulation-output', str(Path(simulation_output_path).resolve())])
++            command.extend([
++                '--simulation-output', str(Path(simulation_output_path).resolve()),
++                '--simulation-faces', str(simulation_faces),
++            ])
 +        subprocess.run(command, check=True)
 +    return str(output_path)
 \ No newline at end of file
@@ -5663,10 +6214,10 @@ index 0e5f58e..20b044a 100644
      resolution = max(list(x.spatial_shape))
 diff --git a/trellis2_api.py b/trellis2_api.py
 new file mode 100644
-index 0000000..92b24df
+index 0000000..aec7e70
 --- /dev/null
 +++ b/trellis2_api.py
-@@ -0,0 +1,147 @@
+@@ -0,0 +1,153 @@
 +# Copyright (C) 2026 Intel Corporation
 +# SPDX-License-Identifier: Apache-2.0
 +
@@ -5752,6 +6303,7 @@ index 0000000..92b24df
 +    pipeline_type: Literal["512", "1024", "1024_cascade", "1536_cascade"] = Query(
 +        "512"
 +    ),
++    max_faces: int = Query(200_000, ge=10_000, le=1_000_000),
 +):
 +    image_bytes = await image_file.read(request.app.state.max_upload_bytes + 1)
 +    if len(image_bytes) > request.app.state.max_upload_bytes:
@@ -5778,6 +6330,7 @@ index 0000000..92b24df
 +                image,
 +                pipeline_type,
 +                output_path,
++                max_faces,
 +            )
 +    except Exception:
 +        output_path.unlink(missing_ok=True)
@@ -5792,7 +6345,9 @@ index 0000000..92b24df
 +    )
 +
 +
-+def _generate_glb(pipeline, image: Image.Image, pipeline_type: str, output_path: Path):
++def _generate_glb(
++    pipeline, image: Image.Image, pipeline_type: str, output_path: Path, max_faces: int
++):
 +    import torch
 +
 +    from trellis2.utils.glb_utils import export_mesh_with_voxel_to_glb
@@ -5803,6 +6358,8 @@ index 0000000..92b24df
 +            mesh,
 +            output_path.with_suffix(".source.glb"),
 +            simulation_output_path=output_path,
++            max_faces=max_faces,
++            simulation_faces=max_faces,
 +        )
 +
 +

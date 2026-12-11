@@ -3,8 +3,10 @@
 
 import { runImageTo3d, trellisTimeoutMs } from '@/lib/process/imageTo3dPipeline';
 import {
+  IMAGE_TO_3D_DEFAULT_FACES,
   IMAGE_TO_3D_PIPELINE_TYPES,
   imageTo3dImageError,
+  isValidImageTo3dFaces,
   type ImageTo3dEvent,
   type ImageTo3dPipelineType,
 } from '@/lib/scenes/imageTo3dApi';
@@ -32,6 +34,14 @@ export async function POST(request: Request): Promise<Response> {
   ) {
     return errorResponse('Choose a supported image-to-3D quality.');
   }
+  const maxFacesField = form.get('maxFaces');
+  const maxFaces = maxFacesField === null ? IMAGE_TO_3D_DEFAULT_FACES : Number(maxFacesField);
+  if (typeof maxFacesField === 'object' && maxFacesField !== null) {
+    return errorResponse('Choose a supported maximum face count.');
+  }
+  if (!isValidImageTo3dFaces(maxFaces)) {
+    return errorResponse('Choose a maximum face count between 10,000 and 1,000,000.');
+  }
 
   if (!(imageFile instanceof File)) return errorResponse('Choose a PNG, JPEG, or WebP image.');
   const imageError = imageTo3dImageError(imageFile);
@@ -55,6 +65,7 @@ export async function POST(request: Request): Promise<Response> {
         const result = await runImageTo3d({
           image: imageFile,
           pipelineType: pipelineType as ImageTo3dPipelineType,
+          maxFaces,
           timeoutMs,
           signal,
           send,

@@ -8,6 +8,10 @@ import { Box, Code2, ImageUp, Loader2, Play, Square, X } from 'lucide-react';
 import { useRef, useState } from 'react';
 
 import {
+  IMAGE_TO_3D_DEFAULT_FACES,
+  IMAGE_TO_3D_FACES_STEP,
+  IMAGE_TO_3D_MAX_FACES,
+  IMAGE_TO_3D_MIN_FACES,
   IMAGE_TO_3D_PIPELINE_TYPES,
   IMAGE_TO_3D_STAGES,
   type ImageTo3dEvent,
@@ -81,6 +85,7 @@ export function PrimitiveObjectDialog({
   onCreateFromImage: (
     image: File,
     pipelineType: ImageTo3dPipelineType,
+    maxFaces: number,
     onEvent: (event: ImageTo3dEvent) => void,
   ) => Promise<void>;
   imageService: TrellisServiceState | null;
@@ -105,7 +110,8 @@ export function PrimitiveObjectDialog({
   const [customError, setCustomError] = useState<string | null>(null);
   const [customPending, setCustomPending] = useState(false);
   const [imageFile, setImageFile] = useState<File | null>(null);
-  const [pipelineType, setPipelineType] = useState<ImageTo3dPipelineType>('512');
+  const [pipelineType, setPipelineType] = useState<ImageTo3dPipelineType>('1024');
+  const [maxFaces, setMaxFaces] = useState(IMAGE_TO_3D_DEFAULT_FACES);
   const [imageError, setImageError] = useState<string | null>(null);
   const [imagePending, setImagePending] = useState(false);
   const [imageStage, setImageStage] = useState<(typeof IMAGE_TO_3D_STAGES)[number] | null>(null);
@@ -158,7 +164,7 @@ export function PrimitiveObjectDialog({
     setImageStage(null);
     setImagePending(true);
     try {
-      await onCreateFromImage(imageFile, pipelineType, (event) => {
+      await onCreateFromImage(imageFile, pipelineType, maxFaces, (event) => {
         if (event.type === 'stage') setImageStage(event.stage);
         else if (event.type === 'log') setImageLogs((lines) => [...lines.slice(-199), event.line]);
       });
@@ -565,6 +571,19 @@ export function PrimitiveObjectDialog({
                     </option>
                   ))}
                 </select>
+              </label>
+              <label className="block text-[11px] text-muted">
+                Max faces: {maxFaces.toLocaleString('en-US')}
+                <input
+                  type="range"
+                  min={IMAGE_TO_3D_MIN_FACES}
+                  max={IMAGE_TO_3D_MAX_FACES}
+                  step={IMAGE_TO_3D_FACES_STEP}
+                  value={maxFaces}
+                  disabled={isBusy}
+                  onChange={(event) => setMaxFaces(Number(event.target.value))}
+                  className="mt-1 w-full accent-accent"
+                />
               </label>
               <p className="text-[11px] leading-4 text-muted">
                 Generates a 3D model with TRELLIS.2, then converts it to MJCF. Higher quality takes

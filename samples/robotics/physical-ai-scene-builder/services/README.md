@@ -37,7 +37,8 @@ uv run --locked --project services/trellis2-runtime hf auth login
 
 Alternatively, provide `HF_TOKEN` in the service environment. Do not commit the token. The first
 service start downloads model weights and may take several minutes. `./setup.sh` installs the
-converter dependency and retrieves the pinned TRELLIS.2 source.
+converter dependency, retrieves the pinned TRELLIS.2 source, and builds the SYCL GPU postprocess
+backend from a pinned CuMesh checkout with `services/cumesh-intel-sycl.patch` applied.
 
 ## Use
 

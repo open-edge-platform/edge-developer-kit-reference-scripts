@@ -23,9 +23,9 @@ def convert_glb_to_obj(
         raise ValueError("The generated GLB must contain triangle meshes.")
     if simulation_ready:
         faces = sum(len(scene.geometry[scene.graph[node][1]].faces) for node in scene.graph.nodes_geometry)
-        if faces > 5_000:
+        if faces > 1_000_000:
             raise ValueError(
-                f"Generated mesh has {faces} triangles; the simulation limit is 5000. "
+                f"Generated mesh has {faces} triangles; the simulation limit is 1000000. "
                 "Update and restart TRELLIS.2 to enable simulation-ready export."
             )
     for index, mesh in enumerate(scene.geometry.values()):

@@ -80,12 +80,16 @@ flowchart LR
    - Node.js\* 20.9 or newer and npm 11 or newer
    - [uv](https://docs.astral.sh/uv/)
    - Git\*
-   - `build-essential`, `pkg-config`, and `python3-dev`
+   - `build-essential`, `cmake`, `pkg-config`, and `python3-dev`
    - The EGL and OpenGL libraries that MuJoCo camera rendering needs
    - A Chromium\*-based browser
+   - Intel OMIX (`intel-omix-dev`), which installs the oneAPI DPC++/C++ Compiler, oneDPL, and oneTBB
+     under `/opt/intel/oneapi` for the GPU postprocess build. Follow the
+     [Intel OMIX guide](https://dgpu-docs.intel.com/getting-started/installing-omix.html). If it is
+     missing, setup stops and prints the commands.
 
    ```bash
-   sudo apt-get update && sudo apt-get install -y build-essential pkg-config python3-dev git \
+   sudo apt-get update && sudo apt-get install -y build-essential cmake pkg-config python3-dev git \
      libegl1 libgl1 libegl-mesa0 libgl1-mesa-dri
    ```
 
@@ -140,8 +144,10 @@ The app has no user authentication. Expose it only to trusted networks. PostgreS
   minutes.
 - Scripted demonstrations support the SO-101 only. Only one live simulation runs at a time, and
   real-robot evaluation is not available.
-- `./setup.sh` stops if `build-essential`, `pkg-config`, or `python3-dev` is missing. Install them
-  with the command in [Prerequisites](#prerequisites) and re-run it.
+- `./setup.sh` stops if `build-essential`, `cmake`, `pkg-config`, or `python3-dev` is missing. Install
+  them with the command in [Prerequisites](#prerequisites) and re-run it.
+- `./setup.sh` also stops if Intel OMIX (`intel-omix-dev`) is not installed, meaning the oneAPI compiler,
+  oneDPL, or oneTBB is missing. Install it with the commands setup prints, then re-run it.
 - Virtual cameras do not appear until `v4l2loopback` is loaded. Setup does not fail without it.
 - If port `3000` or `5432` is in use, change `PORT` or `POSTGRES_PORT` in the root `.env`. If
   `POSTGRES_PORT` changes, re-run `./setup.sh` to update the database connection.
@@ -155,6 +161,6 @@ The app has no user authentication. Expose it only to trusted networks. PostgreS
 | [Development guide](docs/DEV.md)                                          | Setup and configuration                     |
 | [Python control examples](integrations/python/examples/control-README.md) | Connect a Python client and control a scene |
 | [ROS 2 bridge](integrations/ros2/README.md)                               | Optional ROS control and RViz\* setup       |
-| [Image-to-3D services](services/README.md)                                | TRELLIS.2 and glb2obj setup                 |
+| [Image-to-3D services](services/README.md)                                | TRELLIS.2, CuMesh\*, and glb2obj setup      |
 
 \*Other names and brands may be claimed as the property of others.
