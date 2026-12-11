@@ -159,15 +159,17 @@ export function AssetBrowserPanel({
     mutationFn: async ({
       image,
       pipelineType,
+      maxFaces,
       onEvent,
     }: {
       image: File;
       pipelineType: ImageTo3dPipelineType;
+      maxFaces: number;
       onEvent: (event: ImageTo3dEvent) => void;
     }) => {
       let conversion: Obj2MjcfConversion;
       try {
-        conversion = await convertImageTo3d({ image, pipelineType, onEvent });
+        conversion = await convertImageTo3d({ image, pipelineType, maxFaces, onEvent });
       } finally {
         // The pipeline saves the object to the library, so list it even if placement fails.
         queryClient.invalidateQueries({ queryKey: ['assets'] });
@@ -586,8 +588,8 @@ export function AssetBrowserPanel({
             onCreateCustomShape={async (name, source) => {
               await createCustomShape.mutateAsync({ name, source });
             }}
-            onCreateFromImage={async (image, pipelineType, onEvent) => {
-              await createFromImage.mutateAsync({ image, pipelineType, onEvent });
+            onCreateFromImage={async (image, pipelineType, maxFaces, onEvent) => {
+              await createFromImage.mutateAsync({ image, pipelineType, maxFaces, onEvent });
             }}
             imageService={imageServiceStatus.data ?? null}
             imageServiceError={imageServiceError?.message ?? null}

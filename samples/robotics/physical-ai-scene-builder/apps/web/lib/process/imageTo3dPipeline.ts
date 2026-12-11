@@ -14,6 +14,7 @@ import { runOneShotProcess } from '@/lib/process/runOneShotProcess';
 import { requestTrellis } from '@/lib/process/trellisRequest';
 import { trellisApiUrl } from '@/lib/process/trellisService';
 import {
+  IMAGE_TO_3D_DEFAULT_FACES,
   objectModelAssetName,
   type ImageTo3dEvent,
   type ImageTo3dPipelineType,
@@ -64,12 +65,14 @@ export interface ImageTo3dResult {
 export async function runImageTo3d({
   image: imageFile,
   pipelineType,
+  maxFaces = IMAGE_TO_3D_DEFAULT_FACES,
   timeoutMs,
   signal,
   send,
 }: {
   image: File;
   pipelineType: ImageTo3dPipelineType;
+  maxFaces?: number;
   timeoutMs: number;
   signal: AbortSignal;
   send: (event: Exclude<ImageTo3dEvent, { type: 'result' | 'error' }>) => void;
@@ -90,7 +93,7 @@ export async function runImageTo3d({
     let trellisResponse: Response;
     try {
       trellisResponse = await requestTrellis(
-        `${trellisApiUrl()}/generate?pipeline_type=${encodeURIComponent(pipelineType)}`,
+        `${trellisApiUrl()}/generate?pipeline_type=${encodeURIComponent(pipelineType)}&max_faces=${maxFaces}`,
         trellisForm,
         AbortSignal.any([signal, abort.signal]),
       );
