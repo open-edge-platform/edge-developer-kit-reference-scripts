@@ -1,0 +1,19 @@
+# backend
+backend/__pycache__/
+backend/logs/
+backend/venvs/
+backend/agents/__pycache__/
+backend/orchestrator/__pycache__/
+backend/mcp_servers/__pycache__/
+
+# engine
+engine/*
+!engine/README.md
+
+# tests
+tests/__pycache__/
+tests/coverity/logs/
+tests/coverity/reports/
+tests/coverity/thirdparty/
+tests/shellcheck/shellcheck-report/
+tests/shellcheck/thirdparty/

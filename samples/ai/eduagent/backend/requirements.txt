@@ -1,0 +1,8 @@
+mcp[cli]
+httpx
+fastapi
+uvicorn[standard]
+pydantic
+pyyaml
+llama-index-core
+llama-index-llms-openai-like

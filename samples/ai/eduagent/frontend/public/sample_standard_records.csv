@@ -1,0 +1,71 @@
+studentId,fullName,subject,examGrade,achievedLevel,standardCode,description,status
+STU-1001,Nurul Ain binti Razali,Mathematics,B,L5,1.1.1,Recognise positive and negative numbers,Achieved
+STU-1001,Nurul Ain binti Razali,Mathematics,B,L5,1.1.2,Represent integers on a number line,Achieved
+STU-1001,Nurul Ain binti Razali,Mathematics,B,L5,1.2.1,Compare and arrange integers,Achieved
+STU-1001,Nurul Ain binti Razali,Mathematics,B,L5,1.3.1,Add and subtract integers,Achieved
+STU-1001,Nurul Ain binti Razali,Mathematics,B,L5,1.4.1,Solve simple routine problems,Achieved
+STU-1001,Nurul Ain binti Razali,Mathematics,B,L5,1.5.1,Solve complex routine problems,Achieved
+STU-1001,Nurul Ain binti Razali,Mathematics,B,L5,1.6.1,Solve non-routine problems creatively,Not Achieved
+STU-1002,Muhammad Haziq bin Zulkifli,Mathematics,A,L6,1.1.1,Recognise positive and negative numbers,Achieved
+STU-1002,Muhammad Haziq bin Zulkifli,Mathematics,A,L6,1.1.2,Represent integers on a number line,Achieved
+STU-1002,Muhammad Haziq bin Zulkifli,Mathematics,A,L6,1.2.1,Compare and arrange integers,Achieved
+STU-1002,Muhammad Haziq bin Zulkifli,Mathematics,A,L6,1.3.1,Add and subtract integers,Achieved
+STU-1002,Muhammad Haziq bin Zulkifli,Mathematics,A,L6,1.4.1,Solve simple routine problems,Achieved
+STU-1002,Muhammad Haziq bin Zulkifli,Mathematics,A,L6,1.5.1,Solve complex routine problems,Achieved
+STU-1002,Muhammad Haziq bin Zulkifli,Mathematics,A,L6,1.6.1,Solve non-routine problems creatively,Achieved
+STU-1003,Mei Ling Tan,Mathematics,A,L6,1.1.1,Recognise positive and negative numbers,Achieved
+STU-1003,Mei Ling Tan,Mathematics,A,L6,1.1.2,Represent integers on a number line,Achieved
+STU-1003,Mei Ling Tan,Mathematics,A,L6,1.2.1,Compare and arrange integers,Achieved
+STU-1003,Mei Ling Tan,Mathematics,A,L6,1.3.1,Add and subtract integers,Achieved
+STU-1003,Mei Ling Tan,Mathematics,A,L6,1.4.1,Solve simple routine problems,Achieved
+STU-1003,Mei Ling Tan,Mathematics,A,L6,1.5.1,Solve complex routine problems,Achieved
+STU-1003,Mei Ling Tan,Mathematics,A,L6,1.6.1,Solve non-routine problems creatively,Achieved
+STU-1004,Arjun a/l Krishnamurthy,Mathematics,C,L4,1.1.1,Recognise positive and negative numbers,Achieved
+STU-1004,Arjun a/l Krishnamurthy,Mathematics,C,L4,1.1.2,Represent integers on a number line,Achieved
+STU-1004,Arjun a/l Krishnamurthy,Mathematics,C,L4,1.2.1,Compare and arrange integers,Achieved
+STU-1004,Arjun a/l Krishnamurthy,Mathematics,C,L4,1.3.1,Add and subtract integers,Achieved
+STU-1004,Arjun a/l Krishnamurthy,Mathematics,C,L4,1.4.1,Solve simple routine problems,Achieved
+STU-1004,Arjun a/l Krishnamurthy,Mathematics,C,L4,1.5.1,Solve complex routine problems,Not Achieved
+STU-1004,Arjun a/l Krishnamurthy,Mathematics,C,L4,1.6.1,Solve non-routine problems creatively,Not Achieved
+STU-1005,Puteri Balqis binti Shahrul,Mathematics,B,L5,1.1.1,Recognise positive and negative numbers,Achieved
+STU-1005,Puteri Balqis binti Shahrul,Mathematics,B,L5,1.1.2,Represent integers on a number line,Achieved
+STU-1005,Puteri Balqis binti Shahrul,Mathematics,B,L5,1.2.1,Compare and arrange integers,Achieved
+STU-1005,Puteri Balqis binti Shahrul,Mathematics,B,L5,1.3.1,Add and subtract integers,Achieved
+STU-1005,Puteri Balqis binti Shahrul,Mathematics,B,L5,1.4.1,Solve simple routine problems,Achieved
+STU-1005,Puteri Balqis binti Shahrul,Mathematics,B,L5,1.5.1,Solve complex routine problems,Achieved
+STU-1005,Puteri Balqis binti Shahrul,Mathematics,B,L5,1.6.1,Solve non-routine problems creatively,Not Achieved
+STU-1006,Wei Jian Lim,Mathematics,A,L6,1.1.1,Recognise positive and negative numbers,Achieved
+STU-1006,Wei Jian Lim,Mathematics,A,L6,1.1.2,Represent integers on a number line,Achieved
+STU-1006,Wei Jian Lim,Mathematics,A,L6,1.2.1,Compare and arrange integers,Achieved
+STU-1006,Wei Jian Lim,Mathematics,A,L6,1.3.1,Add and subtract integers,Achieved
+STU-1006,Wei Jian Lim,Mathematics,A,L6,1.4.1,Solve simple routine problems,Achieved
+STU-1006,Wei Jian Lim,Mathematics,A,L6,1.5.1,Solve complex routine problems,Achieved
+STU-1006,Wei Jian Lim,Mathematics,A,L6,1.6.1,Solve non-routine problems creatively,Achieved
+STU-1007,Kavitha a/p Selvakumar,Mathematics,D,L3,1.1.1,Recognise positive and negative numbers,Achieved
+STU-1007,Kavitha a/p Selvakumar,Mathematics,D,L3,1.1.2,Represent integers on a number line,Achieved
+STU-1007,Kavitha a/p Selvakumar,Mathematics,D,L3,1.2.1,Compare and arrange integers,Achieved
+STU-1007,Kavitha a/p Selvakumar,Mathematics,D,L3,1.3.1,Add and subtract integers,Achieved
+STU-1007,Kavitha a/p Selvakumar,Mathematics,D,L3,1.4.1,Solve simple routine problems,Not Achieved
+STU-1007,Kavitha a/p Selvakumar,Mathematics,D,L3,1.5.1,Solve complex routine problems,Not Achieved
+STU-1007,Kavitha a/p Selvakumar,Mathematics,D,L3,1.6.1,Solve non-routine problems creatively,Not Achieved
+STU-1008,Danish Irfan bin Fadzillah,Mathematics,B,L5,1.1.1,Recognise positive and negative numbers,Achieved
+STU-1008,Danish Irfan bin Fadzillah,Mathematics,B,L5,1.1.2,Represent integers on a number line,Achieved
+STU-1008,Danish Irfan bin Fadzillah,Mathematics,B,L5,1.2.1,Compare and arrange integers,Achieved
+STU-1008,Danish Irfan bin Fadzillah,Mathematics,B,L5,1.3.1,Add and subtract integers,Achieved
+STU-1008,Danish Irfan bin Fadzillah,Mathematics,B,L5,1.4.1,Solve simple routine problems,Achieved
+STU-1008,Danish Irfan bin Fadzillah,Mathematics,B,L5,1.5.1,Solve complex routine problems,Achieved
+STU-1008,Danish Irfan bin Fadzillah,Mathematics,B,L5,1.6.1,Solve non-routine problems creatively,Not Achieved
+STU-1009,Priya a/p Suresh Kumar,Mathematics,B,L5,1.1.1,Recognise positive and negative numbers,Achieved
+STU-1009,Priya a/p Suresh Kumar,Mathematics,B,L5,1.1.2,Represent integers on a number line,Achieved
+STU-1009,Priya a/p Suresh Kumar,Mathematics,B,L5,1.2.1,Compare and arrange integers,Achieved
+STU-1009,Priya a/p Suresh Kumar,Mathematics,B,L5,1.3.1,Add and subtract integers,Achieved
+STU-1009,Priya a/p Suresh Kumar,Mathematics,B,L5,1.4.1,Solve simple routine problems,Achieved
+STU-1009,Priya a/p Suresh Kumar,Mathematics,B,L5,1.5.1,Solve complex routine problems,Achieved
+STU-1009,Priya a/p Suresh Kumar,Mathematics,B,L5,1.6.1,Solve non-routine problems creatively,Not Achieved
+STU-1010,Muhammad Izzat bin Hairul,Mathematics,E,L2,1.1.1,Recognise positive and negative numbers,Achieved
+STU-1010,Muhammad Izzat bin Hairul,Mathematics,E,L2,1.1.2,Represent integers on a number line,Achieved
+STU-1010,Muhammad Izzat bin Hairul,Mathematics,E,L2,1.2.1,Compare and arrange integers,Not Achieved
+STU-1010,Muhammad Izzat bin Hairul,Mathematics,E,L2,1.3.1,Add and subtract integers,Not Achieved
+STU-1010,Muhammad Izzat bin Hairul,Mathematics,E,L2,1.4.1,Solve simple routine problems,Not Achieved
+STU-1010,Muhammad Izzat bin Hairul,Mathematics,E,L2,1.5.1,Solve complex routine problems,Not Achieved
+STU-1010,Muhammad Izzat bin Hairul,Mathematics,E,L2,1.6.1,Solve non-routine problems creatively,Not Achieved

@@ -1,0 +1,22 @@
+# Copyright (C) 2026 Intel Corporation
+# SPDX-License-Identifier: Apache-2.0
+
+# Subjects offered in the subject drop-down lists (mastery entry, marking schemes) and the
+# curriculum standards used to measure mastery. Changes apply on next page load.
+#
+# A subject is either a plain name or { name, standards }. Standards a teacher saves in the app
+# (Mastery > Data Entry > Subject Mastery > Edit standards) override the list defined here.
+# `level` is the overall level (L1-L6) at which a standard counts as mastered.
+subjects:
+  # Sample: a subject with its own standards
+  - name: Mathematics
+    standards:
+      - { code: "1.1.1", description: "Recognise positive and negative numbers", level: L1 }
+      - { code: "1.1.2", description: "Represent integers on a number line", level: L1 }
+      - { code: "1.2.1", description: "Compare and arrange integers", level: L2 }
+      - { code: "1.3.1", description: "Add and subtract integers", level: L3 }
+      - { code: "1.4.1", description: "Solve simple routine problems", level: L4 }
+      - { code: "1.5.1", description: "Solve complex routine problems", level: L5 }
+      - { code: "1.6.1", description: "Solve non-routine problems creatively", level: L6 }
+  - English
+  - Science

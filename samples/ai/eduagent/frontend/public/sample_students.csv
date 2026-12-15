@@ -1,0 +1,11 @@
+studentId,fullName,gender,dob,grade,classSection,enrollmentDate,guardianName,contactNumber,contactEmail
+STU-1001,Nurul Ain binti Razali,female,2016-03-14,3,A,2024-01-03,Rozita binti Hamid,+60 12-345 6789,rozita.hamid@gmail.com
+STU-1002,Muhammad Haziq bin Zulkifli,male,2016-11-05,3,A,2024-01-03,Zulkifli bin Othman,+60 11-234 5678,zulkifli.othman@gmail.com
+STU-1003,Mei Ling Tan,female,2016-06-22,3,A,2024-01-03,Tan Siew Khim,+60 16-789 0123,siewkhim.tan@gmail.com
+STU-1004,Arjun a/l Krishnamurthy,male,2016-02-17,3,A,2024-01-03,Krishnamurthy a/l Subramaniam,+60 17-456 7890,krishnamurthy.sub@gmail.com
+STU-1005,Puteri Balqis binti Shahrul,female,2016-09-30,3,A,2024-01-03,Shahrul Nizam bin Baharudin,+60 13-567 8901,shahrulnizam.b@gmail.com
+STU-1006,Wei Jian Lim,male,2016-12-01,3,A,2024-01-03,Lim Boon Huat,+60 19-678 9012,boonhuat.lim@gmail.com
+STU-1007,Kavitha a/p Selvakumar,female,2016-07-08,3,A,2024-01-03,Selvakumar a/l Pillai,+60 12-789 0134,selvakumar.pillai@gmail.com
+STU-1008,Danish Irfan bin Fadzillah,male,2016-04-19,3,A,2024-01-03,Fadzillah bin Roslan,+60 18-890 1245,fadzillah.roslan@gmail.com
+STU-1009,Priya a/p Suresh Kumar,female,2016-08-11,3,A,2024-01-03,Suresh Kumar a/l Rajan,+60 14-901 2345,sureshkumar.rajan@gmail.com
+STU-1010,Muhammad Izzat bin Hairul,male,2016-05-23,3,A,2024-01-03,Hairul Nizam bin Saiful,+60 11-012 3456,hairulnizam.saiful@gmail.com
