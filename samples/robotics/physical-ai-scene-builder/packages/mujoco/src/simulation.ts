@@ -79,6 +79,10 @@ export class Simulation {
     this.mujoco = mujoco;
     this.name = name;
     this.model = mujoco.MjModel.from_xml_string(xml);
+    // The WASM build returns null instead of throwing when compilation fails, e.g. on heap exhaustion.
+    if (!this.model) {
+      throw new Error('MuJoCo could not compile the scene; the WASM memory may be exhausted.');
+    }
     let data: MjData | undefined;
     try {
       this.clipping = applyCameraClipping(this.model, (adr) => this.nameAt(adr));

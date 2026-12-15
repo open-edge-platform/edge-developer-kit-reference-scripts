@@ -1,0 +1,2821 @@
+diff --git a/sycl/.gitignore b/sycl/.gitignore
+new file mode 100644
+index 0000000..84c048a
+--- /dev/null
++++ b/sycl/.gitignore
+@@ -0,0 +1 @@
++/build/
+diff --git a/sycl/CMakeLists.txt b/sycl/CMakeLists.txt
+new file mode 100644
+index 0000000..fbc4d73
+--- /dev/null
++++ b/sycl/CMakeLists.txt
+@@ -0,0 +1,51 @@
++cmake_minimum_required(VERSION 3.18)
++project(cumesh_sycl LANGUAGES CXX)
++
++# Independent SYCL implementation; the algorithms follow CuMesh and cubvh (both MIT), no upstream code is built.
++# Applied by setup.sh on top of a pinned CuMesh checkout at services/cumesh-sycl.
++# Build with the oneAPI compiler:
++#   source /opt/intel/oneapi/setvars.sh
++#   cmake -S services/cumesh-sycl/sycl -B services/cumesh-sycl/build -DCMAKE_CXX_COMPILER=icpx -DCMAKE_BUILD_TYPE=Release
++#   cmake --build services/cumesh-sycl/build --parallel
++
++set(CMAKE_CXX_STANDARD 17)
++set(CMAKE_CXX_STANDARD_REQUIRED ON)
++if(NOT CMAKE_BUILD_TYPE)
++  set(CMAKE_BUILD_TYPE Release)
++endif()
++
++add_library(cumesh_sycl SHARED
++  src/context.cpp
++  src/clean_mesh.cpp
++  src/decimate_qem.cpp
++  src/bvh.cpp
++  src/bake.cpp
++  src/dc.cpp
++  src/cleanup.cpp
++)
++target_include_directories(cumesh_sycl PUBLIC include)
++target_compile_options(cumesh_sycl PRIVATE -fsycl -ffp-contract=off -fno-fast-math)
++target_link_options(cumesh_sycl PRIVATE -fsycl)
++# Ahead-of-time binaries skip the multi-second first-run JIT; SPIR-V stays in the library for other GPUs.
++find_program(OCLOC ocloc)
++option(CUMESH_AOT "Precompile for Battlemage GPUs" ON)
++if(CUMESH_AOT AND OCLOC)
++  target_compile_options(cumesh_sycl PRIVATE -fsycl-targets=spir64,intel_gpu_bmg_g21,intel_gpu_bmg_g31)
++  target_link_options(cumesh_sycl PRIVATE -fsycl-targets=spir64,intel_gpu_bmg_g21,intel_gpu_bmg_g31)
++endif()
++# Lets the native binary dlopen this library without sourcing setvars.sh. The Level Zero adapter is loaded by
++# libsycl later and only finds libumf/libhwloc if they are already in the process, so link them explicitly.
++get_filename_component(ICPX_BIN_DIR "${CMAKE_CXX_COMPILER}" DIRECTORY)
++get_filename_component(ICPX_LIB_DIR "${ICPX_BIN_DIR}/../lib" ABSOLUTE)
++get_filename_component(ONEAPI_ROOT "${ICPX_BIN_DIR}/../../.." ABSOLUTE)
++set(UMF_LIB_DIR "${ONEAPI_ROOT}/umf/latest/lib")
++set(TCM_LIB_DIR "${ONEAPI_ROOT}/tcm/latest/lib")
++target_link_options(cumesh_sycl PRIVATE "-Wl,-rpath,${ICPX_LIB_DIR}:${UMF_LIB_DIR}:${TCM_LIB_DIR}")
++if(EXISTS "${UMF_LIB_DIR}/libumf.so" AND EXISTS "${TCM_LIB_DIR}/libhwloc.so" AND EXISTS "${ICPX_LIB_DIR}/libintlc.so.5")
++  target_link_libraries(cumesh_sycl PRIVATE
++    -Wl,--no-as-needed "${ICPX_LIB_DIR}/libintlc.so.5" "${UMF_LIB_DIR}/libumf.so" "${TCM_LIB_DIR}/libhwloc.so"
++    -Wl,--as-needed)
++endif()
++
++add_executable(bvh_test EXCLUDE_FROM_ALL test/bvh_test.cpp)
++target_link_libraries(bvh_test PRIVATE cumesh_sycl)
+diff --git a/sycl/include/cumesh_sycl.h b/sycl/include/cumesh_sycl.h
+new file mode 100644
+index 0000000..48d9238
+--- /dev/null
++++ b/sycl/include/cumesh_sycl.h
+@@ -0,0 +1,57 @@
++// C ABI of the SYCL mesh kernels; loaded at run time by trellis-xpu-postprocess so the CPU build never needs icpx.
++#pragma once
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++// 1 when a usable GPU queue exists.
++int cumesh_sycl_available(void);
++
++// Name of the selected GPU ("" when none).
++const char* cumesh_sycl_device_name(void);
++
++// Drops degenerate faces, then flips faces so winding is consistent across manifold (exactly-2-face) edges.
++// `faces` is int32[3*face_count], rewritten in place. Returns the new face count, or <0 on failure
++// (faces untouched). Same result as the CPU clean_mesh: each component is oriented relative to its lowest face index.
++int cumesh_sycl_clean_mesh(int32_t* faces, int face_count, int* flipped_out);
++
++// QEM edge-collapse decimation to `target_faces` (same rounds and threshold ladder as the CPU decimate_qem).
++// out_verts needs room for V0*3 floats and out_faces for F0*3 ints. Returns 0 on success, <0 on failure.
++int cumesh_sycl_decimate_qem(const float* verts, int V0, const int32_t* faces, int F0, int target_faces,
++                             float* out_verts, int* out_V, int32_t* out_faces, int* out_F, int* rounds_out,
++                             float* thresh_out);
++
++// Device triangle BVH. The handle owns device copies of the mesh; free it with cumesh_sycl_bvh_free.
++void* cumesh_sycl_bvh_build(const float* verts, int V, const int32_t* faces, int F);
++void cumesh_sycl_bvh_free(void* handle);
++// Closest surface point per query within max_dist (face = -1 when none). Host in/out arrays.
++int cumesh_sycl_bvh_closest(void* handle, const float* points, int count, float max_dist, int32_t* face,
++                            float* point, float* dist2);
++
++// UV unwrap + bake of the sparse PBR voxel volume (feats: [N*6] base RGB, metallic, roughness, alpha) into two
++// T x T RGBA textures. bvh may be null (no surface snapping). Output capacities: out_verts 3*F*3 floats,
++// out_uv 3*F*2 floats, out_faces F*3 ints, out_base/out_mr T*T*4 bytes. Returns 0 on success, <0 on failure.
++int cumesh_sycl_uv_bake(const float* verts, int V, const int32_t* faces, int F, int T, void* bvh,
++                        const int32_t* vox_coords, const float* vox_feats, int vox_count, int vox_res,
++                        float* out_verts, float* out_uv, int32_t* out_faces, uint8_t* out_base, uint8_t* out_mr,
++                        int* out_V, int* out_charts, float* out_density);
++
++// Narrow-band UDF dual-contouring remesh around the mesh behind `bvh` (res^3 grid, offset band*cell). Returns an
++// opaque result (null on failure or when too few voxels are active); read it back with cumesh_sycl_remesh_dc_read
++// into buffers of out_V*3 floats and out_F*3 ints, then free it.
++void* cumesh_sycl_remesh_dc(void* bvh, int res, int band, int* out_V, int* out_F);
++int cumesh_sycl_remesh_dc_read(void* result, float* out_verts, int32_t* out_faces);
++void cumesh_sycl_remesh_dc_free(void* result);
++
++// Merges vertices within `step` (each joins the lowest-index vertex within reach). `verts` and `faces` are rewritten
++// in place (verts compacted to *out_V vertices). Returns 0 on success, <0 on failure.
++int cumesh_sycl_weld(float* verts, int V, int32_t* faces, int F, float step, int* out_V);
++
++// Directed (a<<32|b) edges used by exactly one face. Returns the count (written only if <= capacity), <0 on failure.
++int64_t cumesh_sycl_boundary_edges(const int32_t* faces, int F, uint64_t* out, int64_t capacity);
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/sycl/src/bake.cpp b/sycl/src/bake.cpp
+new file mode 100644
+index 0000000..ac10707
+--- /dev/null
++++ b/sycl/src/bake.cpp
+@@ -0,0 +1,728 @@
++// GPU UV bake: normal-cone chart clustering (CuMesh compute_charts), planar chart projection, shelf packing,
++// rasterization with voxel/BVH-snapped sampling, and a jump-flood gutter fill. Replaces xatlas and Telea.
++#include "bvh.h"
++#include "common.h"
++#include "cumesh_sycl.h"
++
++#include <algorithm>
++#include <chrono>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <limits>
++#include <vector>
++
++using namespace cumesh;
++
++namespace {
++
++constexpr float kAreaW = 0.1f, kPerimW = 1e-4f, kMaxCost = 1.5707963f;
++// Merged cone half-angle bound: keeps planar projection of a chart injective and the stretch below 1/cos(0.95).
++constexpr float kMaxHalf = 0.95f;
++constexpr int kPad = 2;
++constexpr uint32_t kInvalidSeed = 0xffffffffu;
++
++struct VoxTable {
++    const uint64_t* keys;
++    const uint32_t* idx;
++    const float* feats;
++    uint32_t n;
++    int res;
++};
++
++inline uint64_t vkey(int x, int y, int z) {
++    return ((uint64_t)(uint32_t)x << 40) | ((uint64_t)(uint32_t)y << 20) | (uint32_t)z;
++}
++
++inline int vfind(const VoxTable& t, uint64_t k) {
++    uint32_t lo = 0, hi = t.n;
++    while (lo < hi) {
++        const uint32_t mid = (lo + hi) >> 1;
++        if (t.keys[mid] < k) lo = mid + 1; else hi = mid;
++    }
++    return (lo < t.n && t.keys[lo] == k) ? (int)t.idx[lo] : -1;
++}
++
++inline bool trilinear(const VoxTable& t, const float* p, float* out) {
++    float w[3];
++    int b[3];
++    for (int a = 0; a < 3; ++a) {
++        const float gf = (p[a] + 0.5f) * t.res - 0.5f;
++        b[a] = (int)sycl::floor(gf);
++        w[a] = gf - b[a];
++    }
++    float acc[6] = {0, 0, 0, 0, 0, 0}, wsum = 0.f;
++    for (int dz = 0; dz < 2; ++dz)
++        for (int dy = 0; dy < 2; ++dy)
++            for (int dx = 0; dx < 2; ++dx) {
++                const float ww = (dx ? w[0] : 1 - w[0]) * (dy ? w[1] : 1 - w[1]) * (dz ? w[2] : 1 - w[2]);
++                if (ww <= 0.f) continue;
++                const int i = vfind(t, vkey(b[0] + dx, b[1] + dy, b[2] + dz));
++                if (i < 0) continue;
++                const float* f = &t.feats[(size_t)i * 6];
++                for (int k = 0; k < 6; ++k) acc[k] += ww * f[k];
++                wsum += ww;
++            }
++    if (wsum <= 1e-6f) return false;
++    for (int k = 0; k < 6; ++k) out[k] = acc[k] / wsum;
++    return true;
++}
++
++// Mirrors VoxSampler::sample with snap_unconditionally (closest surface point first), then the ring search.
++inline bool sample(const VoxTable& t, const BvhView* bvh, const float* p, float* out) {
++    if (bvh) {
++        const Hit h = bvh_closest(*bvh, p, 1e30f);
++        if (h.face >= 0 && trilinear(t, h.p, out)) return true;
++    }
++    if (trilinear(t, p, out)) return true;
++    int b[3];
++    float fr[3];
++    for (int a = 0; a < 3; ++a) {
++        const float grid = (p[a] + 0.5f) * t.res - 0.5f;
++        b[a] = (int)sycl::floor(grid);
++        fr[a] = grid - b[a];
++    }
++    for (int r = 1; r <= 3; ++r) {
++        float racc[6] = {0, 0, 0, 0, 0, 0};
++        int hits = 0;
++        for (int dz = -r; dz <= r + 1; ++dz)
++            for (int dy = -r; dy <= r + 1; ++dy)
++                for (int dx = -r; dx <= r + 1; ++dx) {
++                    const float dd = sycl::fmax(sycl::fmax(sycl::fabs(dx - fr[0]), sycl::fabs(dy - fr[1])),
++                                                sycl::fabs(dz - fr[2]));
++                    if (dd > r + 0.5f || (r > 1 && dd <= r - 0.5f)) continue;
++                    const int i = vfind(t, vkey(b[0] + dx, b[1] + dy, b[2] + dz));
++                    if (i < 0) continue;
++                    const float* f = &t.feats[(size_t)i * 6];
++                    for (int k = 0; k < 6; ++k) racc[k] += f[k];
++                    ++hits;
++                }
++        if (hits) {
++            for (int k = 0; k < 6; ++k) out[k] = racc[k] / hits;
++            return true;
++        }
++    }
++    return false;
++}
++
++inline uint8_t to_u8(float v) {
++    v *= 255.f;
++    return (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v));
++}
++
++struct Timer {
++    std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
++    bool on = std::getenv("CUMESH_PROFILE") != nullptr;
++    void lap(const char* label) {
++        const auto now = std::chrono::steady_clock::now();
++        if (on) std::printf("  [gpu-phase] bake %s: %.3fs\n", label, std::chrono::duration<double>(now - last).count());
++        last = now;
++    }
++};
++
++}  // namespace
++
++extern "C" int cumesh_sycl_uv_bake(const float* verts, int V, const int32_t* faces, int F, int T, void* bvh_handle,
++                                   const int32_t* vox_coords, const float* vox_feats, int vox_count, int vox_res,
++                                   float* out_verts, float* out_uv, int32_t* out_faces, uint8_t* out_base,
++                                   uint8_t* out_mr, int* out_V, int* out_charts, float* out_density) {
++    sycl::queue* qp = queue_or_null();
++    if (!qp || V <= 0 || F <= 0 || T < 16 || T > 8192 || vox_count <= 0) return -1;
++    sycl::queue& q = *qp;
++    try {
++        Timer timer;
++        auto policy = oneapi::dpl::execution::make_device_policy(q);
++        const size_t C3 = (size_t)F * 3, Fz = (size_t)F;
++        Arena arena(q, Fz * 640 + (size_t)V * 64 + (64u << 20));
++
++        Dev<float> dverts(q, (size_t)V * 3);
++        Dev<int32_t> dfaces(q, C3);
++        q.memcpy(dverts.get(), verts, (size_t)V * 3 * sizeof(float)).wait();
++        q.memcpy(dfaces.get(), faces, C3 * sizeof(int32_t)).wait();
++        const float* pv = dverts.get();
++        const int32_t* pf = dfaces.get();
++
++        // Voxel table: sorted keys + feature rows.
++        Dev<uint64_t> vkeys(q, (size_t)vox_count);
++        Dev<uint32_t> vidx(q, (size_t)vox_count);
++        Dev<float> vfeats(q, (size_t)vox_count * 6);
++        {
++            Dev<int32_t> vc(q, (size_t)vox_count * 3);
++            q.memcpy(vc.get(), vox_coords, (size_t)vox_count * 3 * sizeof(int32_t)).wait();
++            q.memcpy(vfeats.get(), vox_feats, (size_t)vox_count * 6 * sizeof(float)).wait();
++            const int32_t* c = vc.get();
++            uint64_t* k = vkeys.get();
++            uint32_t* ix = vidx.get();
++            launch(q, (size_t)vox_count, [=](sycl::id<1> id) {
++                const size_t i = id[0];
++                k[i] = vkey(c[3 * i], c[3 * i + 1], c[3 * i + 2]);
++                ix[i] = (uint32_t)i;
++            });
++            oneapi::dpl::sort_by_key(policy, vkeys.get(), vkeys.get() + vox_count, vidx.get());
++            q.wait();
++        }
++        const VoxTable vox{vkeys.get(), vidx.get(), vfeats.get(), (uint32_t)vox_count, vox_res};
++        BvhView bvh_view{};
++        const bool has_bvh = bvh_handle != nullptr;
++        if (has_bvh) bvh_view = static_cast<GpuBvh*>(bvh_handle)->view();
++        timer.lap("upload + voxel table");
++
++        // Face normals/areas and manifold face-pair adjacency.
++        auto fn = arena.make<float>(Fz * 3);
++        auto farea = arena.make<float>(Fz);
++        {
++            float *n = fn.get(), *a = farea.get();
++            launch(q, Fz, [=](sycl::id<1> id) {
++                const size_t f = id[0];
++                float e1[3], e2[3];
++                for (int k = 0; k < 3; ++k) {
++                    e1[k] = pv[3 * pf[3 * f + 1] + k] - pv[3 * pf[3 * f] + k];
++                    e2[k] = pv[3 * pf[3 * f + 2] + k] - pv[3 * pf[3 * f] + k];
++                }
++                const float nx = e1[1] * e2[2] - e1[2] * e2[1], ny = e1[2] * e2[0] - e1[0] * e2[2],
++                            nz = e1[0] * e2[1] - e1[1] * e2[0];
++                const float l = sycl::sqrt(nx * nx + ny * ny + nz * nz);
++                a[f] = 0.5f * l;
++                n[3 * f] = l > 1e-20f ? nx / l : 0.f;
++                n[3 * f + 1] = l > 1e-20f ? ny / l : 0.f;
++                n[3 * f + 2] = l > 1e-20f ? nz / l : 0.f;
++            });
++        }
++        auto ekeys = arena.make<uint64_t>(C3);
++        auto ecorner = arena.make<uint32_t>(C3);
++        {
++            uint64_t* k = ekeys.get();
++            uint32_t* cc = ecorner.get();
++            launch(q, C3, [=](sycl::id<1> id) {
++                const size_t c = id[0], f = c / 3, j = c % 3;
++                const uint32_t a = (uint32_t)pf[c], b = (uint32_t)pf[3 * f + (j + 1) % 3];
++                const uint32_t lo = a < b ? a : b, hi = a < b ? b : a;
++                k[c] = ((uint64_t)lo << 32) | hi;
++                cc[c] = (uint32_t)c;
++            });
++        }
++        oneapi::dpl::sort_by_key(policy, ekeys.get(), ekeys.get() + C3, ecorner.get());
++        q.wait();
++        const size_t Pmax = C3 / 2 + 1;
++        auto pa = arena.make<uint32_t>(Pmax), pb = arena.make<uint32_t>(Pmax);
++        auto plen = arena.make<float>(Pmax);
++        auto counter = arena.make<uint32_t>(4);
++        q.memset(counter.get(), 0, 4 * sizeof(uint32_t)).wait();
++        {
++            const uint64_t* k = ekeys.get();
++            const uint32_t* cc = ecorner.get();
++            uint32_t *a = pa.get(), *b = pb.get(), *ctr = counter.get();
++            float* l = plen.get();
++            launch(q, C3, [=](sycl::id<1> id) {
++                const size_t i = id[0];
++                if (!(i == 0 || k[i] != k[i - 1])) return;
++                if (i + 1 >= C3 || k[i + 1] != k[i] || (i + 2 < C3 && k[i + 2] == k[i])) return;
++                const uint32_t v0 = (uint32_t)(k[i] >> 32), v1 = (uint32_t)(k[i] & 0xffffffffu);
++                const float dx = pv[3 * v0] - pv[3 * v1], dy = pv[3 * v0 + 1] - pv[3 * v1 + 1],
++                            dz = pv[3 * v0 + 2] - pv[3 * v1 + 2];
++                const uint32_t s = u32_ref(ctr[0]).fetch_add(1u);
++                a[s] = cc[i] / 3;
++                b[s] = cc[i + 1] / 3;
++                l[s] = sycl::sqrt(dx * dx + dy * dy + dz * dz);
++            });
++        }
++        const uint32_t P = read_u32(q, counter.get());
++        timer.lap("normals + adjacency");
++
++        // Bottom-up chart merging. Charts are named by their lowest face id.
++        auto chart = arena.make<uint32_t>(Fz);
++        auto cax = arena.make<float>(Fz * 3);
++        auto carea = arena.make<float>(Fz), cperim = arena.make<float>(Fz), cshared = arena.make<float>(Fz);
++        auto chalf = arena.make<uint32_t>(Fz), cmap = arena.make<uint32_t>(Fz);
++        auto pk = arena.make<uint64_t>(P ? P : 1), uk = arena.make<uint64_t>(P ? P : 1);
++        auto pl = arena.make<float>(P ? P : 1), ul = arena.make<float>(P ? P : 1), pcost = arena.make<float>(P ? P : 1);
++        auto cmin = arena.make<uint64_t>(Fz);
++        {
++            uint32_t* c = chart.get();
++            launch(q, Fz, [=](sycl::id<1> id) { c[id[0]] = (uint32_t)id[0]; });
++        }
++        for (int round = 0; round < 256 && P > 0; ++round) {
++            q.memset(cax.get(), 0, Fz * 3 * sizeof(float));
++            q.memset(carea.get(), 0, Fz * sizeof(float));
++            q.memset(cperim.get(), 0, Fz * sizeof(float));
++            q.memset(cshared.get(), 0, Fz * sizeof(float));
++            q.memset(chalf.get(), 0, Fz * sizeof(uint32_t));
++            q.wait();
++            {
++                const uint32_t* c = chart.get();
++                const float *n = fn.get(), *a = farea.get();
++                float *ax = cax.get(), *ar = carea.get(), *pm = cperim.get();
++                launch(q, Fz, [=](sycl::id<1> id) {
++                    const size_t f = id[0];
++                    const uint32_t ch = c[f];
++                    for (int k = 0; k < 3; ++k) f32_ref(ax[3 * ch + k]).fetch_add(n[3 * f + k]);
++                    f32_ref(ar[ch]).fetch_add(a[f]);
++                    float per = 0.f;
++                    for (int j = 0; j < 3; ++j) {
++                        const int v0 = pf[3 * f + j], v1 = pf[3 * f + (j + 1) % 3];
++                        const float dx = pv[3 * v0] - pv[3 * v1], dy = pv[3 * v0 + 1] - pv[3 * v1 + 1],
++                                    dz = pv[3 * v0 + 2] - pv[3 * v1 + 2];
++                        per += sycl::sqrt(dx * dx + dy * dy + dz * dz);
++                    }
++                    f32_ref(pm[ch]).fetch_add(per);
++                });
++                float* axn = cax.get();
++                launch(q, Fz, [=](sycl::id<1> id) {
++                    const size_t f = id[0];
++                    if (c[f] != f) return;
++                    const float l = sycl::sqrt(axn[3 * f] * axn[3 * f] + axn[3 * f + 1] * axn[3 * f + 1] +
++                                               axn[3 * f + 2] * axn[3 * f + 2]);
++                    if (l > 1e-20f) { axn[3 * f] /= l; axn[3 * f + 1] /= l; axn[3 * f + 2] /= l; }
++                    else { axn[3 * f] = 0.f; axn[3 * f + 1] = 0.f; axn[3 * f + 2] = 1.f; }
++                });
++                uint32_t* hf = chalf.get();
++                launch(q, Fz, [=](sycl::id<1> id) {
++                    const size_t f = id[0];
++                    const uint32_t ch = c[f];
++                    float d = axn[3 * ch] * n[3 * f] + axn[3 * ch + 1] * n[3 * f + 1] + axn[3 * ch + 2] * n[3 * f + 2];
++                    d = d < -1.f ? -1.f : (d > 1.f ? 1.f : d);
++                    u32_ref(hf[ch]).fetch_max(sycl::bit_cast<uint32_t>(sycl::acos(d)));
++                });
++                const uint32_t *a0 = pa.get(), *b0 = pb.get();
++                const float* l0 = plen.get();
++                uint64_t* keys = pk.get();
++                float* vals = pl.get();
++                float* shared = cshared.get();
++                launch(q, P, [=](sycl::id<1> id) {
++                    const size_t e = id[0];
++                    const uint32_t c0 = c[a0[e]], c1 = c[b0[e]];
++                    if (c0 == c1) {
++                        f32_ref(shared[c0]).fetch_add(2.f * l0[e]);
++                        keys[e] = UINT64_MAX;
++                        vals[e] = 0.f;
++                    } else {
++                        const uint32_t lo = c0 < c1 ? c0 : c1, hi = c0 < c1 ? c1 : c0;
++                        keys[e] = ((uint64_t)lo << 32) | hi;
++                        vals[e] = l0[e];
++                    }
++                });
++                float* perim = cperim.get();
++                const float* sh = cshared.get();
++                launch(q, Fz, [=](sycl::id<1> id) {
++                    if (c[id[0]] == id[0]) perim[id[0]] -= sh[id[0]];
++                });
++            }
++            oneapi::dpl::sort_by_key(policy, pk.get(), pk.get() + P, pl.get());
++            q.wait();
++            const auto ends = oneapi::dpl::reduce_by_segment(policy, pk.get(), pk.get() + P, pl.get(), uk.get(), ul.get());
++            q.wait();
++            size_t U = (size_t)(ends.first - uk.get());
++            if (U && [&] { uint64_t last = 0; q.memcpy(&last, uk.get() + U - 1, 8).wait(); return last == UINT64_MAX; }()) --U;
++            if (U == 0) break;
++            q.fill(cmin.get(), UINT64_MAX, Fz).wait();
++            {
++                const uint64_t* keys = uk.get();
++                const float* vals = ul.get();
++                const float *ax = cax.get(), *ar = carea.get(), *pm = cperim.get();
++                const uint32_t* hf = chalf.get();
++                float* cost = pcost.get();
++                uint64_t* cm = cmin.get();
++                launch(q, U, [=](sycl::id<1> id) {
++                    const size_t e = id[0];
++                    const uint32_t c0 = (uint32_t)(keys[e] >> 32), c1 = (uint32_t)(keys[e] & 0xffffffffu);
++                    float ca = ax[3 * c0] * ax[3 * c1] + ax[3 * c0 + 1] * ax[3 * c1 + 1] + ax[3 * c0 + 2] * ax[3 * c1 + 2];
++                    ca = ca < -1.f ? -1.f : (ca > 1.f ? 1.f : ca);
++                    const float aa = sycl::acos(ca);
++                    const float h0 = sycl::bit_cast<float>(hf[c0]), h1 = sycl::bit_cast<float>(hf[c1]);
++                    const float lo = sycl::fmin(-h0, aa - h1), hi = sycl::fmax(h0, aa + h1);
++                    const float na = ar[c0] + ar[c1];
++                    const float np = pm[c0] + pm[c1] - 2.f * vals[e];
++                    const float half = (hi - lo) * 0.5f;
++                    float c = half + kAreaW * na + kPerimW * (na > 1e-20f ? np * np / na : 0.f);
++                    if (half > kMaxHalf || c > kMaxCost) c = INFINITY;
++                    cost[e] = c;
++                    if (!sycl::isfinite(c)) return;
++                    const uint64_t packed = ((uint64_t)sycl::bit_cast<uint32_t>(c) << 32) | (uint32_t)e;
++                    u64_ref(cm[c0]).fetch_min(packed);
++                    u64_ref(cm[c1]).fetch_min(packed);
++                });
++                uint32_t* map = cmap.get();
++                launch(q, Fz, [=](sycl::id<1> id) { map[id[0]] = (uint32_t)id[0]; });
++                uint32_t* any = counter.get() + 1;
++                q.memset(any, 0, sizeof(uint32_t)).wait();
++                launch(q, U, [=](sycl::id<1> id) {
++                    const size_t e = id[0];
++                    if (!sycl::isfinite(cost[e])) return;
++                    const uint32_t c0 = (uint32_t)(keys[e] >> 32), c1 = (uint32_t)(keys[e] & 0xffffffffu);
++                    if ((uint32_t)(cm[c0] & 0xffffffffu) != (uint32_t)e || (uint32_t)(cm[c1] & 0xffffffffu) != (uint32_t)e)
++                        return;
++                    map[c1] = c0;
++                    u32_ref(*any).store(1u);
++                });
++                if (read_u32(q, any) == 0) break;
++                uint32_t* c2 = chart.get();
++                launch(q, Fz, [=](sycl::id<1> id) { c2[id[0]] = map[c2[id[0]]]; });
++            }
++        }
++        timer.lap("chart clustering");
++
++        // Dense chart ids.
++        auto isrep = arena.make<uint32_t>(Fz), rid = arena.make<uint32_t>(Fz), cid = arena.make<uint32_t>(Fz);
++        {
++            const uint32_t* c = chart.get();
++            uint32_t* r = isrep.get();
++            launch(q, Fz, [=](sycl::id<1> id) { r[id[0]] = c[id[0]] == id[0] ? 1u : 0u; });
++        }
++        oneapi::dpl::exclusive_scan(policy, isrep.get(), isrep.get() + Fz, rid.get(), 0u);
++        q.wait();
++        uint32_t last_rid = 0, last_rep = 0;
++        q.memcpy(&last_rid, rid.get() + Fz - 1, 4).wait();
++        q.memcpy(&last_rep, isrep.get() + Fz - 1, 4).wait();
++        const uint32_t NC = last_rid + last_rep;
++        {
++            const uint32_t *c = chart.get(), *r = rid.get();
++            uint32_t* o = cid.get();
++            launch(q, Fz, [=](sycl::id<1> id) { o[id[0]] = r[c[id[0]]]; });
++        }
++
++        // Per-chart projection plane from the area-weighted normal.
++        auto aw = arena.make<float>((size_t)NC * 3), basis = arena.make<float>((size_t)NC * 6);
++        q.memset(aw.get(), 0, (size_t)NC * 3 * sizeof(float)).wait();
++        {
++            const uint32_t* o = cid.get();
++            const float *n = fn.get(), *a = farea.get();
++            float* w = aw.get();
++            launch(q, Fz, [=](sycl::id<1> id) {
++                const size_t f = id[0];
++                for (int k = 0; k < 3; ++k) f32_ref(w[3 * o[f] + k]).fetch_add(n[3 * f + k] * a[f]);
++            });
++            float* bs = basis.get();
++            launch(q, NC, [=](sycl::id<1> id) {
++                const size_t c = id[0];
++                float nx = w[3 * c], ny = w[3 * c + 1], nz = w[3 * c + 2];
++                float l = sycl::sqrt(nx * nx + ny * ny + nz * nz);
++                if (l < 1e-20f) { nx = 0; ny = 0; nz = 1; l = 1; }
++                nx /= l; ny /= l; nz /= l;
++                float up[3] = {0, 0, 1};
++                if (sycl::fabs(nz) > 0.9f) { up[0] = 1; up[2] = 0; }
++                float bu[3] = {up[1] * nz - up[2] * ny, up[2] * nx - up[0] * nz, up[0] * ny - up[1] * nx};
++                l = sycl::sqrt(bu[0] * bu[0] + bu[1] * bu[1] + bu[2] * bu[2]);
++                for (int k = 0; k < 3; ++k) bu[k] = l > 1e-20f ? bu[k] / l : (k == 0 ? 1.f : 0.f);
++                const float bv[3] = {ny * bu[2] - nz * bu[1], nz * bu[0] - nx * bu[2], nx * bu[1] - ny * bu[0]};
++                for (int k = 0; k < 3; ++k) { bs[6 * c + k] = bu[k]; bs[6 * c + 3 + k] = bv[k]; }
++            });
++        }
++
++        // Unique (chart, vertex) pairs become the output vertices.
++        auto ckeys = arena.make<uint64_t>(C3);
++        auto ccorner = arena.make<uint32_t>(C3), cstart = arena.make<uint32_t>(C3), cslot = arena.make<uint32_t>(C3);
++        {
++            const uint32_t* o = cid.get();
++            uint64_t* k = ckeys.get();
++            uint32_t* cc = ccorner.get();
++            launch(q, C3, [=](sycl::id<1> id) {
++                const size_t c = id[0];
++                k[c] = ((uint64_t)o[c / 3] << 32) | (uint32_t)pf[c];
++                cc[c] = (uint32_t)c;
++            });
++        }
++        oneapi::dpl::sort_by_key(policy, ckeys.get(), ckeys.get() + C3, ccorner.get());
++        q.wait();
++        {
++            const uint64_t* k = ckeys.get();
++            uint32_t* st = cstart.get();
++            launch(q, C3, [=](sycl::id<1> id) {
++                const size_t i = id[0];
++                st[i] = (i == 0 || k[i] != k[i - 1]) ? 1u : 0u;
++            });
++        }
++        oneapi::dpl::inclusive_scan(policy, cstart.get(), cstart.get() + C3, cslot.get());
++        q.wait();
++        uint32_t Vo = 0;
++        q.memcpy(&Vo, cslot.get() + C3 - 1, 4).wait();
++        auto uvert = arena.make<uint32_t>(Vo), uchart = arena.make<uint32_t>(Vo), c2u = arena.make<uint32_t>(C3);
++        auto pu = arena.make<float>(Vo), pvv = arena.make<float>(Vo);
++        auto bounds = arena.make<uint32_t>((size_t)NC * 4);
++        {
++            std::vector<uint32_t> hb((size_t)NC * 4);
++            for (uint32_t c = 0; c < NC; ++c) { hb[4 * c] = 0xffffffffu; hb[4 * c + 1] = 0; hb[4 * c + 2] = 0xffffffffu; hb[4 * c + 3] = 0; }
++            q.memcpy(bounds.get(), hb.data(), hb.size() * 4).wait();
++            const uint64_t* k = ckeys.get();
++            const uint32_t *cc = ccorner.get(), *sl = cslot.get(), *st = cstart.get();
++            uint32_t *uvt = uvert.get(), *uch = uchart.get(), *map = c2u.get();
++            launch(q, C3, [=](sycl::id<1> id) {
++                const size_t i = id[0];
++                const uint32_t slot = sl[i] - 1;
++                map[cc[i]] = slot;
++                if (st[i]) { uvt[slot] = (uint32_t)(k[i] & 0xffffffffu); uch[slot] = (uint32_t)(k[i] >> 32); }
++            });
++            const float* bs = basis.get();
++            float *u = pu.get(), *v = pvv.get();
++            uint32_t* bd = bounds.get();
++            launch(q, Vo, [=](sycl::id<1> id) {
++                const size_t i = id[0];
++                const uint32_t c = uch[i], vi = uvt[i];
++                const float x = pv[3 * vi], y = pv[3 * vi + 1], z = pv[3 * vi + 2];
++                const float uu = x * bs[6 * c] + y * bs[6 * c + 1] + z * bs[6 * c + 2];
++                const float vv = x * bs[6 * c + 3] + y * bs[6 * c + 4] + z * bs[6 * c + 5];
++                u[i] = uu; v[i] = vv;
++                u32_ref(bd[4 * c]).fetch_min(float_to_ordered(uu));
++                u32_ref(bd[4 * c + 1]).fetch_max(float_to_ordered(uu));
++                u32_ref(bd[4 * c + 2]).fetch_min(float_to_ordered(vv));
++                u32_ref(bd[4 * c + 3]).fetch_max(float_to_ordered(vv));
++            });
++        }
++        // Landscape rectangles (width >= height) in world units; rot marks charts turned 90 degrees.
++        auto rw = arena.make<float>(NC), rh = arena.make<float>(NC);
++        auto rrot = arena.make<uint32_t>(NC);
++        {
++            const uint32_t* bd = bounds.get();
++            float *w = rw.get(), *h = rh.get();
++            uint32_t* r = rrot.get();
++            launch(q, NC, [=](sycl::id<1> id) {
++                const size_t c = id[0];
++                const float du = ordered_to_float(bd[4 * c + 1]) - ordered_to_float(bd[4 * c]);
++                const float dv = ordered_to_float(bd[4 * c + 3]) - ordered_to_float(bd[4 * c + 2]);
++                const bool rot = du < dv;
++                r[c] = rot ? 1u : 0u;
++                w[c] = rot ? dv : du;
++                h[c] = rot ? du : dv;
++            });
++        }
++        timer.lap("charts + projection");
++
++        // Shelf packing at a texel density found by bracketing.
++        std::vector<float> hw(NC), hh(NC);
++        q.memcpy(hw.data(), rw.get(), NC * sizeof(float)).wait();
++        q.memcpy(hh.data(), rh.get(), NC * sizeof(float)).wait();
++        double area_sum = 0;
++        for (uint32_t c = 0; c < NC; ++c) area_sum += (double)hw[c] * hh[c];
++        auto rwi = arena.make<int32_t>(NC), rhi = arena.make<int32_t>(NC), ox = arena.make<int32_t>(NC),
++             oy = arena.make<int32_t>(NC);
++        auto okey = arena.make<uint64_t>(NC);
++        auto oord = arena.make<uint32_t>(NC);
++        auto pack_ok = arena.make<uint32_t>(1);
++        const auto try_pack = [&](float s) -> bool {
++            {
++                const float *w = rw.get(), *h = rh.get();
++                int32_t *wi = rwi.get(), *hi = rhi.get();
++                uint64_t* key = okey.get();
++                uint32_t* ord = oord.get();
++                launch(q, NC, [=](sycl::id<1> id) {
++                    const size_t c = id[0];
++                    const int32_t a = (int32_t)sycl::ceil(w[c] * s) + 2 * kPad;
++                    const int32_t b = (int32_t)sycl::ceil(h[c] * s) + 2 * kPad;
++                    wi[c] = a; hi[c] = b;
++                    key[c] = ((uint64_t)(0xffffffffu - (uint32_t)b) << 32) | (uint32_t)c;
++                    ord[c] = (uint32_t)c;
++                });
++            }
++            oneapi::dpl::sort(policy, okey.get(), okey.get() + NC);
++            q.wait();
++            const int32_t *wi = rwi.get(), *hi = rhi.get();
++            const uint64_t* key = okey.get();
++            int32_t *oxp = ox.get(), *oyp = oy.get();
++            uint32_t* ok = pack_ok.get();
++            q.memset(ok, 0, sizeof(uint32_t)).wait();
++            q.single_task([=]() {
++                int x = 0, y = 0, shelf = 0;
++                bool fit = true;
++                for (uint32_t i = 0; i < NC && fit; ++i) {
++                    const uint32_t c = (uint32_t)(key[i] & 0xffffffffu);
++                    const int w = wi[c], h = hi[c];
++                    if (w > T || h > T) { fit = false; break; }
++                    if (x + w > T) { y += shelf; x = 0; shelf = 0; }
++                    if (y + h > T) { fit = false; break; }
++                    oxp[c] = x; oyp[c] = y;
++                    x += w;
++                    shelf = h > shelf ? h : shelf;
++                }
++                *ok = fit ? 1u : 0u;
++            }).wait();
++            return read_u32(q, ok) == 1;
++        };
++        float s_ok = 0.f;
++        {
++            float s = std::sqrt(0.7f * (float)T * (float)T / (float)std::max(area_sum, 1e-12));
++            if (try_pack(s)) {
++                s_ok = s;
++                float hi = 0.f;
++                for (int i = 0; i < 40; ++i) {
++                    if (try_pack(s * 1.12f)) { s *= 1.12f; s_ok = s; } else { hi = s * 1.12f; break; }
++                }
++                for (int i = 0; i < 6 && hi > 0.f; ++i) {
++                    const float mid = 0.5f * (s_ok + hi);
++                    if (try_pack(mid)) s_ok = mid; else hi = mid;
++                }
++            } else {
++                float hi = s;
++                for (int i = 0; i < 80 && s_ok == 0.f; ++i) {
++                    s *= 0.9f;
++                    if (try_pack(s)) s_ok = s; else hi = s;
++                }
++                if (s_ok > 0.f)
++                    for (int i = 0; i < 4; ++i) {
++                        const float mid = 0.5f * (s_ok + hi);
++                        if (try_pack(mid)) s_ok = mid; else hi = mid;
++                    }
++            }
++            if (s_ok == 0.f || !try_pack(s_ok)) {
++                std::fprintf(stderr, "cumesh_sycl_uv_bake: %u charts do not fit a %dx%d atlas\n", NC, T, T);
++                return -2;
++            }
++        }
++        timer.lap("packing");
++
++        // Output vertices, UVs, faces.
++        Dev<float> ov(q, (size_t)Vo * 3), ouv(q, (size_t)Vo * 2);
++        Dev<int32_t> ofc(q, C3);
++        {
++            const uint32_t *uvt = uvert.get(), *uch = uchart.get(), *rot = rrot.get();
++            const float *u = pu.get(), *v = pvv.get();
++            const uint32_t* bd = bounds.get();
++            const int32_t *oxp = ox.get(), *oyp = oy.get();
++            float *o3 = ov.get(), *o2 = ouv.get();
++            const float s = s_ok;
++            const float invT = 1.f / (float)T;
++            launch(q, Vo, [=](sycl::id<1> id) {
++                const size_t i = id[0];
++                const uint32_t c = uch[i], vi = uvt[i];
++                for (int k = 0; k < 3; ++k) o3[3 * i + k] = pv[3 * vi + k];
++                const float umin = ordered_to_float(bd[4 * c]), vmin = ordered_to_float(bd[4 * c + 2]);
++                const float vmax = ordered_to_float(bd[4 * c + 3]);
++                float x, y;
++                if (rot[c]) { x = (vmax - v[i]) * s; y = (u[i] - umin) * s; }
++                else { x = (u[i] - umin) * s; y = (v[i] - vmin) * s; }
++                o2[2 * i] = ((float)(oxp[c] + kPad) + x) * invT;
++                o2[2 * i + 1] = ((float)(oyp[c] + kPad) + y) * invT;
++            });
++            const uint32_t* map = c2u.get();
++            int32_t* of = ofc.get();
++            launch(q, C3, [=](sycl::id<1> id) { of[id[0]] = (int32_t)map[id[0]]; });
++        }
++
++        // Rasterize: the highest face id wins each texel, matching the CPU's last-writer order.
++        const size_t TT = (size_t)T * T;
++        Dev<uint32_t> idbuf(q, TT), seed_a(q, TT), seed_b(q, TT);
++        Dev<uint8_t> base(q, TT * 4), mr(q, TT * 4);
++        q.memset(idbuf.get(), 0, TT * sizeof(uint32_t)).wait();
++        {
++            const float* uv = ouv.get();
++            const int32_t* of = ofc.get();
++            uint32_t* id_buf = idbuf.get();
++            launch(q, Fz, [=](sycl::id<1> id) {
++                const size_t f = id[0];
++                float px[3], py[3];
++                for (int j = 0; j < 3; ++j) { px[j] = uv[2 * of[3 * f + j]] * T; py[j] = uv[2 * of[3 * f + j] + 1] * T; }
++                int x0 = (int)sycl::floor(sycl::fmin(sycl::fmin(px[0], px[1]), px[2]));
++                int x1 = (int)sycl::ceil(sycl::fmax(sycl::fmax(px[0], px[1]), px[2]));
++                int y0 = (int)sycl::floor(sycl::fmin(sycl::fmin(py[0], py[1]), py[2]));
++                int y1 = (int)sycl::ceil(sycl::fmax(sycl::fmax(py[0], py[1]), py[2]));
++                x0 = x0 < 0 ? 0 : x0; y0 = y0 < 0 ? 0 : y0; x1 = x1 > T - 1 ? T - 1 : x1; y1 = y1 > T - 1 ? T - 1 : y1;
++                const float d = (py[1] - py[2]) * (px[0] - px[2]) + (px[2] - px[1]) * (py[0] - py[2]);
++                if (sycl::fabs(d) < 1e-9f || x0 > x1 || y0 > y1) return;
++                for (int y = y0; y <= y1; ++y)
++                    for (int x = x0; x <= x1; ++x) {
++                        const float fx = x + 0.5f, fy = y + 0.5f;
++                        const float w0 = ((py[1] - py[2]) * (fx - px[2]) + (px[2] - px[1]) * (fy - py[2])) / d;
++                        const float w1 = ((py[2] - py[0]) * (fx - px[2]) + (px[0] - px[2]) * (fy - py[2])) / d;
++                        const float w2 = 1.f - w0 - w1;
++                        if (w0 < -0.001f || w1 < -0.001f || w2 < -0.001f) continue;
++                        u32_ref(id_buf[(size_t)y * T + x]).fetch_max((uint32_t)f + 1u);
++                    }
++            });
++        }
++        timer.lap("rasterize ids");
++        {
++            const float* uv = ouv.get();
++            const int32_t* of = ofc.get();
++            uint32_t *id_buf = idbuf.get(), *sa = seed_a.get();
++            uint8_t *bs = base.get(), *mm = mr.get();
++            const bool use_bvh = has_bvh;
++            launch(q, TT, [=](sycl::id<1> id) {
++                const size_t t = id[0];
++                const uint32_t fid = id_buf[t];
++                sa[t] = kInvalidSeed;
++                if (!fid) return;
++                const size_t f = fid - 1;
++                float px[3], py[3];
++                for (int j = 0; j < 3; ++j) { px[j] = uv[2 * of[3 * f + j]] * T; py[j] = uv[2 * of[3 * f + j] + 1] * T; }
++                const float d = (py[1] - py[2]) * (px[0] - px[2]) + (px[2] - px[1]) * (py[0] - py[2]);
++                const int x = (int)(t % T), y = (int)(t / T);
++                const float fx = x + 0.5f, fy = y + 0.5f;
++                const float w0 = ((py[1] - py[2]) * (fx - px[2]) + (px[2] - px[1]) * (fy - py[2])) / d;
++                const float w1 = ((py[2] - py[0]) * (fx - px[2]) + (px[0] - px[2]) * (fy - py[2])) / d;
++                const float w2 = 1.f - w0 - w1;
++                float p[3];
++                for (int a = 0; a < 3; ++a)
++                    p[a] = w0 * pv[3 * pf[3 * f] + a] + w1 * pv[3 * pf[3 * f + 1] + a] + w2 * pv[3 * pf[3 * f + 2] + a];
++                float s[6];
++                const bool have = sample(vox, use_bvh ? &bvh_view : nullptr, p, s);
++                id_buf[t] = have ? 1u : 0u;
++                if (!have) return;
++                bs[4 * t] = to_u8(s[0]); bs[4 * t + 1] = to_u8(s[1]); bs[4 * t + 2] = to_u8(s[2]); bs[4 * t + 3] = to_u8(s[5]);
++                mm[4 * t] = 0; mm[4 * t + 1] = to_u8(s[4]); mm[4 * t + 2] = to_u8(s[3]); mm[4 * t + 3] = 255;
++                sa[t] = ((uint32_t)y << 16) | (uint32_t)x;
++            });
++        }
++        timer.lap("sample voxels");
++
++        // Jump flooding: every uncovered texel takes the colour of its nearest covered one.
++        {
++            uint32_t *in = seed_a.get(), *out = seed_b.get();
++            const auto pass = [&](int step) {
++                const uint32_t* src = in;
++                uint32_t* dst = out;
++                launch(q, TT, [=](sycl::id<1> id) {
++                    const size_t t = id[0];
++                    const int x = (int)(t % T), y = (int)(t / T);
++                    uint32_t best = src[t];
++                    int bd = 0x7fffffff;
++                    if (best != kInvalidSeed) {
++                        const int dx = (int)(best & 0xffffu) - x, dy = (int)(best >> 16) - y;
++                        bd = dx * dx + dy * dy;
++                    }
++                    for (int oy2 = -1; oy2 <= 1; ++oy2)
++                        for (int ox2 = -1; ox2 <= 1; ++ox2) {
++                            const int nx = x + ox2 * step, ny = y + oy2 * step;
++                            if (nx < 0 || ny < 0 || nx >= T || ny >= T) continue;
++                            const uint32_t s = src[(size_t)ny * T + nx];
++                            if (s == kInvalidSeed) continue;
++                            const int dx = (int)(s & 0xffffu) - x, dy = (int)(s >> 16) - y;
++                            const int d2 = dx * dx + dy * dy;
++                            if (d2 < bd) { bd = d2; best = s; }
++                        }
++                    dst[t] = best;
++                });
++                std::swap(in, out);
++            };
++            for (int step = T / 2; step >= 1; step /= 2) pass(step);
++            pass(2);
++            pass(1);
++            const uint32_t* sd = in;
++            const uint32_t* covered = idbuf.get();
++            uint8_t *bs = base.get(), *mm = mr.get();
++            launch(q, TT, [=](sycl::id<1> id) {
++                const size_t t = id[0];
++                if (covered[t] == 1u) return;
++                const uint32_t s = sd[t];
++                if (s == kInvalidSeed) return;
++                const size_t src = (size_t)(s >> 16) * T + (s & 0xffffu);
++                for (int k = 0; k < 4; ++k) { bs[4 * t + k] = bs[4 * src + k]; mm[4 * t + k] = mm[4 * src + k]; }
++            });
++        }
++        timer.lap("gutter fill");
++
++        q.memcpy(out_verts, ov.get(), (size_t)Vo * 3 * sizeof(float)).wait();
++        q.memcpy(out_uv, ouv.get(), (size_t)Vo * 2 * sizeof(float)).wait();
++        q.memcpy(out_faces, ofc.get(), C3 * sizeof(int32_t)).wait();
++        q.memcpy(out_base, base.get(), TT * 4).wait();
++        q.memcpy(out_mr, mr.get(), TT * 4).wait();
++        *out_V = (int)Vo;
++        if (out_charts) *out_charts = (int)NC;
++        if (out_density) *out_density = s_ok;
++        timer.lap("download");
++        return 0;
++    } catch (const sycl::exception& e) {
++        std::fprintf(stderr, "cumesh_sycl_uv_bake: %s\n", e.what());
++        return -1;
++    } catch (const std::bad_alloc&) {
++        std::fprintf(stderr, "cumesh_sycl_uv_bake: out of device memory\n");
++        return -1;
++    }
++}
+diff --git a/sycl/src/bvh.cpp b/sycl/src/bvh.cpp
+new file mode 100644
+index 0000000..dbca845
+--- /dev/null
++++ b/sycl/src/bvh.cpp
+@@ -0,0 +1,206 @@
++#include "bvh.h"
++#include "cumesh_sycl.h"
++
++#include <cstdio>
++#include <cstring>
++#include <limits>
++
++namespace cumesh {
++namespace {
++
++inline uint64_t expand21(uint64_t x) {
++    x &= 0x1fffffull;
++    x = (x | (x << 32)) & 0x1f00000000ffffull;
++    x = (x | (x << 16)) & 0x1f0000ff0000ffull;
++    x = (x | (x << 8)) & 0x100f00f00f00f00full;
++    x = (x | (x << 4)) & 0x10c30c30c30c30c3ull;
++    x = (x | (x << 2)) & 0x1249249249249249ull;
++    return x;
++}
++
++}  // namespace
++
++std::unique_ptr<GpuBvh> build_bvh(sycl::queue& q, const float* verts, int V, const int32_t* faces, int F) {
++    auto bvh = std::make_unique<GpuBvh>();
++    bvh->q = &q;
++    bvh->face_count = (uint32_t)F;
++    bvh->verts = std::make_unique<Dev<float>>(q, (size_t)V * 3);
++    bvh->faces = std::make_unique<Dev<int32_t>>(q, (size_t)F * 3);
++    q.memcpy(bvh->verts->get(), verts, (size_t)V * 3 * sizeof(float)).wait();
++    q.memcpy(bvh->faces->get(), faces, (size_t)F * 3 * sizeof(int32_t)).wait();
++    const size_t N = (size_t)F;
++    bvh->nodes = std::make_unique<Dev<BvhNode>>(q, 2 * N - 1);
++
++    auto policy = oneapi::dpl::execution::make_device_policy(q);
++    Dev<uint32_t> bounds(q, 6);
++    {
++        const uint32_t init[6] = {0xffffffffu, 0xffffffffu, 0xffffffffu, 0, 0, 0};
++        q.memcpy(bounds.get(), init, sizeof init).wait();
++    }
++    Dev<uint64_t> keys(q, N);
++    Dev<uint32_t> order(q, N);
++    {
++        const float* vv = bvh->verts->get();
++        const int32_t* ff = bvh->faces->get();
++        uint32_t* bd = bounds.get();
++        launch(q, N, [=](sycl::id<1> id) {
++            const size_t f = id[0];
++            for (int k = 0; k < 3; ++k) {
++                const float c = (vv[3 * ff[3 * f] + k] + vv[3 * ff[3 * f + 1] + k] + vv[3 * ff[3 * f + 2] + k]) / 3.f;
++                const uint32_t o = float_to_ordered(c);
++                u32_ref(bd[k]).fetch_min(o);
++                u32_ref(bd[3 + k]).fetch_max(o);
++            }
++        });
++        uint64_t* kk = keys.get();
++        uint32_t* oo = order.get();
++        launch(q, N, [=](sycl::id<1> id) {
++            const size_t f = id[0];
++            uint64_t code = 0;
++            for (int k = 0; k < 3; ++k) {
++                const float lo = ordered_to_float(bd[k]), hi = ordered_to_float(bd[3 + k]);
++                const float c = (vv[3 * ff[3 * f] + k] + vv[3 * ff[3 * f + 1] + k] + vv[3 * ff[3 * f + 2] + k]) / 3.f;
++                float t = hi > lo ? (c - lo) / (hi - lo) : 0.f;
++                t = t < 0.f ? 0.f : (t > 1.f ? 1.f : t);
++                const uint64_t cell = (uint64_t)(t * 2097151.0f);
++                code |= expand21(cell) << (2 - k);
++            }
++            kk[f] = code;
++            oo[f] = (uint32_t)f;
++        });
++    }
++    oneapi::dpl::sort_by_key(policy, keys.get(), keys.get() + N, order.get());
++    q.wait();
++
++    BvhNode* nodes = bvh->nodes->get();
++    const uint32_t n = (uint32_t)N;
++    {
++        const float* vv = bvh->verts->get();
++        const int32_t* ff = bvh->faces->get();
++        const uint32_t* oo = order.get();
++        launch(q, N, [=](sycl::id<1> id) {
++            const size_t k = id[0];
++            const int32_t f = (int32_t)oo[k];
++            BvhNode node;
++            for (int a = 0; a < 3; ++a) {
++                float lo = vv[3 * ff[3 * f] + a], hi = lo;
++                for (int j = 1; j < 3; ++j) {
++                    const float x = vv[3 * ff[3 * f + j] + a];
++                    lo = x < lo ? x : lo;
++                    hi = x > hi ? x : hi;
++                }
++                node.bmin[a] = lo;
++                node.bmax[a] = hi;
++            }
++            node.left = f;
++            node.right = -1;
++            nodes[n - 1 + k] = node;
++        });
++    }
++    if (n == 1) return bvh;
++
++    // Karras 2012: each internal node finds its range and split from the sorted codes.
++    {
++        const uint64_t* kk = keys.get();
++        launch(q, N - 1, [=](sycl::id<1> id) {
++            const int i = (int)id[0];
++            const auto delta = [&](int a, int b) -> int {
++                if (b < 0 || b >= (int)n) return -1;
++                const uint64_t x = kk[a], y = kk[b];
++                if (x == y) return 64 + (int)sycl::clz((uint32_t)(a ^ b));
++                return (int)sycl::clz(x ^ y);
++            };
++            const int d = (delta(i, i + 1) - delta(i, i - 1)) >= 0 ? 1 : -1;
++            const int dmin = delta(i, i - d);
++            int lmax = 2;
++            while (delta(i, i + lmax * d) > dmin) lmax *= 2;
++            int l = 0;
++            for (int t = lmax / 2; t >= 1; t /= 2)
++                if (delta(i, i + (l + t) * d) > dmin) l += t;
++            const int j = i + l * d;
++            const int dnode = delta(i, j);
++            int s = 0;
++            int t = l;
++            do {
++                t = (t + 1) / 2;
++                if (delta(i, i + (s + t) * d) > dnode) s += t;
++            } while (t > 1);
++            const int gamma = i + s * d + (d < 0 ? d : 0);
++            const int lo = i < j ? i : j, hi = i < j ? j : i;
++            nodes[i].left = (lo == gamma) ? (int)(n - 1 + gamma) : gamma;
++            nodes[i].right = (hi == gamma + 1) ? (int)(n - 1 + gamma + 1) : gamma + 1;
++        });
++    }
++
++    // Boxes bottom-up in rounds: a node is ready once both children were finished in an earlier round.
++    Dev<uint32_t> done(q, N - 1), finished(q, 1);
++    q.memset(done.get(), 0, (N - 1) * sizeof(uint32_t)).wait();
++    q.memset(finished.get(), 0, sizeof(uint32_t)).wait();
++    uint32_t* dn = done.get();
++    uint32_t* fin = finished.get();
++    for (uint32_t round = 1; round < 1u << 20; ++round) {
++        launch(q, N - 1, [=](sycl::id<1> id) {
++            const size_t i = id[0];
++            if (dn[i]) return;
++            const int32_t l = nodes[i].left, r = nodes[i].right;
++            const bool lready = l >= (int)n - 1 || (dn[l] && dn[l] < round);
++            const bool rready = r >= (int)n - 1 || (dn[r] && dn[r] < round);
++            if (!lready || !rready) return;
++            for (int a = 0; a < 3; ++a) {
++                nodes[i].bmin[a] = nodes[l].bmin[a] < nodes[r].bmin[a] ? nodes[l].bmin[a] : nodes[r].bmin[a];
++                nodes[i].bmax[a] = nodes[l].bmax[a] > nodes[r].bmax[a] ? nodes[l].bmax[a] : nodes[r].bmax[a];
++            }
++            dn[i] = round;
++            u32_ref(*fin).fetch_add(1u);
++        });
++        if (read_u32(q, fin) == n - 1) break;
++    }
++    return bvh;
++}
++
++}  // namespace cumesh
++
++extern "C" void* cumesh_sycl_bvh_build(const float* verts, int V, const int32_t* faces, int F) {
++    sycl::queue* q = cumesh::queue_or_null();
++    if (!q || V <= 0 || F <= 0) return nullptr;
++    try {
++        return cumesh::build_bvh(*q, verts, V, faces, F).release();
++    } catch (const sycl::exception& e) {
++        std::fprintf(stderr, "cumesh_sycl_bvh_build: %s\n", e.what());
++    } catch (const std::bad_alloc&) {
++        std::fprintf(stderr, "cumesh_sycl_bvh_build: out of device memory\n");
++    }
++    return nullptr;
++}
++
++extern "C" void cumesh_sycl_bvh_free(void* handle) { delete static_cast<cumesh::GpuBvh*>(handle); }
++
++extern "C" int cumesh_sycl_bvh_closest(void* handle, const float* points, int count, float max_dist, int32_t* face,
++                                        float* point, float* dist2) {
++    if (!handle) return -1;
++    auto* bvh = static_cast<cumesh::GpuBvh*>(handle);
++    sycl::queue& q = *bvh->q;
++    try {
++        cumesh::Dev<float> dp(q, (size_t)count * 3), dpt(q, (size_t)count * 3), dd(q, count);
++        cumesh::Dev<int32_t> df(q, count);
++        q.memcpy(dp.get(), points, (size_t)count * 3 * sizeof(float)).wait();
++        const cumesh::BvhView view = bvh->view();
++        const float* pp = dp.get();
++        float *op = dpt.get(), *od = dd.get();
++        int32_t* of = df.get();
++        cumesh::launch(q, (size_t)count, [=](sycl::id<1> id) {
++            const size_t i = id[0];
++            const cumesh::Hit h = cumesh::bvh_closest(view, &pp[3 * i], max_dist);
++            of[i] = h.face;
++            od[i] = h.d2;
++            op[3 * i] = h.p[0]; op[3 * i + 1] = h.p[1]; op[3 * i + 2] = h.p[2];
++        });
++        q.memcpy(face, df.get(), (size_t)count * sizeof(int32_t)).wait();
++        q.memcpy(point, dpt.get(), (size_t)count * 3 * sizeof(float)).wait();
++        q.memcpy(dist2, dd.get(), (size_t)count * sizeof(float)).wait();
++        return 0;
++    } catch (const sycl::exception& e) {
++        std::fprintf(stderr, "cumesh_sycl_bvh_closest: %s\n", e.what());
++        return -1;
++    }
++}
+diff --git a/sycl/src/bvh.h b/sycl/src/bvh.h
+new file mode 100644
+index 0000000..5b45e50
+--- /dev/null
++++ b/sycl/src/bvh.h
+@@ -0,0 +1,131 @@
++// Device-side triangle BVH (LBVH over Morton codes) with exact closest-point queries.
++#pragma once
++#include "common.h"
++
++#include <cmath>
++#include <cstdint>
++#include <memory>
++
++namespace cumesh {
++
++// Internal nodes occupy [0, N-1), leaves [N-1, 2N-1). Leaf: right == -1 and left is the face id.
++struct BvhNode {
++    float bmin[3];
++    float bmax[3];
++    int32_t left;
++    int32_t right;
++};
++
++struct BvhView {
++    const BvhNode* nodes;
++    const float* verts;
++    const int32_t* faces;
++};
++
++struct Hit {
++    float d2;
++    int32_t face;
++    float p[3];
++};
++
++// Ericson, Real-Time Collision Detection 5.1.5.
++inline void closest_on_tri(const float* p, const float* a, const float* b, const float* c, float* out) {
++    float ab[3], ac[3], ap[3];
++    for (int k = 0; k < 3; ++k) { ab[k] = b[k] - a[k]; ac[k] = c[k] - a[k]; ap[k] = p[k] - a[k]; }
++    const auto dot3 = [](const float* x, const float* y) { return x[0] * y[0] + x[1] * y[1] + x[2] * y[2]; };
++    const float d1 = dot3(ab, ap), d2 = dot3(ac, ap);
++    if (d1 <= 0.f && d2 <= 0.f) { for (int k = 0; k < 3; ++k) out[k] = a[k]; return; }
++    float bp[3];
++    for (int k = 0; k < 3; ++k) bp[k] = p[k] - b[k];
++    const float d3 = dot3(ab, bp), d4 = dot3(ac, bp);
++    if (d3 >= 0.f && d4 <= d3) { for (int k = 0; k < 3; ++k) out[k] = b[k]; return; }
++    const float vc = d1 * d4 - d3 * d2;
++    if (vc <= 0.f && d1 >= 0.f && d3 <= 0.f) {
++        const float v = d1 / (d1 - d3);
++        for (int k = 0; k < 3; ++k) out[k] = a[k] + v * ab[k];
++        return;
++    }
++    float cp[3];
++    for (int k = 0; k < 3; ++k) cp[k] = p[k] - c[k];
++    const float d5 = dot3(ab, cp), d6 = dot3(ac, cp);
++    if (d6 >= 0.f && d5 <= d6) { for (int k = 0; k < 3; ++k) out[k] = c[k]; return; }
++    const float vb = d5 * d2 - d1 * d6;
++    if (vb <= 0.f && d2 >= 0.f && d6 <= 0.f) {
++        const float w = d2 / (d2 - d6);
++        for (int k = 0; k < 3; ++k) out[k] = a[k] + w * ac[k];
++        return;
++    }
++    const float va = d3 * d6 - d5 * d4;
++    if (va <= 0.f && (d4 - d3) >= 0.f && (d5 - d6) >= 0.f) {
++        const float w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
++        for (int k = 0; k < 3; ++k) out[k] = b[k] + w * (c[k] - b[k]);
++        return;
++    }
++    const float denom = 1.f / (va + vb + vc);
++    const float v = vb * denom, w = vc * denom;
++    for (int k = 0; k < 3; ++k) out[k] = a[k] + ab[k] * v + ac[k] * w;
++}
++
++inline float box_dist2(const float* p, const BvhNode& n) {
++    float d2 = 0.f;
++    for (int k = 0; k < 3; ++k) {
++        const float v = p[k] < n.bmin[k] ? n.bmin[k] - p[k] : (p[k] > n.bmax[k] ? p[k] - n.bmax[k] : 0.f);
++        d2 += v * v;
++    }
++    return d2;
++}
++
++// Closest surface point within max_dist; face == -1 when nothing is in range.
++inline Hit bvh_closest(const BvhView& bvh, const float* p, float max_dist) {
++    Hit hit;
++    hit.face = -1;
++    hit.d2 = max_dist * max_dist;
++    hit.p[0] = hit.p[1] = hit.p[2] = 0.f;
++    int32_t stack[96];
++    float stack_d2[96];
++    int sp = 0;
++    stack[0] = 0;
++    stack_d2[0] = box_dist2(p, bvh.nodes[0]);
++    sp = 1;
++    while (sp > 0) {
++        --sp;
++        if (stack_d2[sp] >= hit.d2) continue;
++        const BvhNode node = bvh.nodes[stack[sp]];
++        if (node.right < 0) {
++            const int32_t f = node.left;
++            float q[3];
++            closest_on_tri(p, &bvh.verts[3 * bvh.faces[3 * f]], &bvh.verts[3 * bvh.faces[3 * f + 1]],
++                           &bvh.verts[3 * bvh.faces[3 * f + 2]], q);
++            const float dx = q[0] - p[0], dy = q[1] - p[1], dz = q[2] - p[2];
++            const float d2 = dx * dx + dy * dy + dz * dz;
++            if (d2 < hit.d2) {
++                hit.d2 = d2;
++                hit.face = f;
++                hit.p[0] = q[0]; hit.p[1] = q[1]; hit.p[2] = q[2];
++            }
++            continue;
++        }
++        int32_t first = node.left, second = node.right;
++        float dl = box_dist2(p, bvh.nodes[first]), dr = box_dist2(p, bvh.nodes[second]);
++        if (dr < dl) { const float td = dl; dl = dr; dr = td; const int32_t tn = first; first = second; second = tn; }
++        if (sp + 2 <= 96) {
++            if (dr < hit.d2) { stack[sp] = second; stack_d2[sp] = dr; ++sp; }
++            if (dl < hit.d2) { stack[sp] = first; stack_d2[sp] = dl; ++sp; }
++        }
++    }
++    return hit;
++}
++
++// Owns the device copies; the handle behind cumesh_sycl_bvh_build.
++struct GpuBvh {
++    sycl::queue* q = nullptr;
++    std::unique_ptr<Dev<float>> verts;
++    std::unique_ptr<Dev<int32_t>> faces;
++    std::unique_ptr<Dev<BvhNode>> nodes;
++    uint32_t face_count = 0;
++    BvhView view() const { return {nodes->get(), verts->get(), faces->get()}; }
++};
++
++std::unique_ptr<GpuBvh> build_bvh(sycl::queue& q, const float* verts, int V, const int32_t* faces, int F);
++
++}  // namespace cumesh
+diff --git a/sycl/src/clean_mesh.cpp b/sycl/src/clean_mesh.cpp
+new file mode 100644
+index 0000000..623481e
+--- /dev/null
++++ b/sycl/src/clean_mesh.cpp
+@@ -0,0 +1,213 @@
++#include "context.h"
++#include "cumesh_sycl.h"
++
++#include <oneapi/dpl/algorithm>
++#include <oneapi/dpl/execution>
++#include <oneapi/dpl/numeric>
++
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++
++namespace {
++
++using cumesh::Dev;
++using u32_ref = sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::device,
++                                 sycl::access::address_space::global_space>;
++using u64_ref = sycl::atomic_ref<uint64_t, sycl::memory_order::relaxed, sycl::memory_scope::device,
++                                 sycl::access::address_space::global_space>;
++
++uint32_t read_u32(sycl::queue& q, const uint32_t* device_value) {
++    uint32_t v = 0;
++    q.memcpy(&v, device_value, sizeof v).wait();
++    return v;
++}
++
++void zero_u32(sycl::queue& q, uint32_t* device_value) { q.memset(device_value, 0, sizeof(uint32_t)).wait(); }
++
++}  // namespace
++
++extern "C" int cumesh_sycl_clean_mesh(int32_t* faces, int face_count, int* flipped_out) {
++    if (flipped_out) *flipped_out = 0;
++    if (face_count <= 0) return 0;
++    sycl::queue* qp = cumesh::queue_or_null();
++    if (!qp) return -1;
++    sycl::queue& q = *qp;
++    try {
++        auto policy = oneapi::dpl::execution::make_device_policy(q);
++        const size_t F0 = (size_t)face_count;
++
++        Dev<int32_t> raw(q, F0 * 3);
++        q.memcpy(raw.get(), faces, F0 * 3 * sizeof(int32_t)).wait();
++
++        // 1. Drop degenerate faces (a repeated vertex) by scan + scatter, keeping face order.
++        Dev<uint32_t> keep(q, F0), slot(q, F0);
++        {
++            const int32_t* in = raw.get();
++            uint32_t* k = keep.get();
++            q.parallel_for(sycl::range<1>(F0), [=](sycl::id<1> id) {
++                const size_t i = id[0];
++                const int32_t a = in[3 * i], b = in[3 * i + 1], c = in[3 * i + 2];
++                k[i] = (a != b && b != c && a != c) ? 1u : 0u;
++            }).wait();
++        }
++        oneapi::dpl::exclusive_scan(policy, keep.get(), keep.get() + F0, slot.get(), 0u);
++        q.wait();
++        uint32_t last_slot = 0, last_keep = 0;
++        q.memcpy(&last_slot, slot.get() + F0 - 1, sizeof last_slot).wait();
++        q.memcpy(&last_keep, keep.get() + F0 - 1, sizeof last_keep).wait();
++        const size_t nf = (size_t)last_slot + last_keep;
++        if (nf == 0) return 0;
++
++        Dev<int32_t> tri(q, nf * 3);
++        {
++            const int32_t* in = raw.get();
++            int32_t* out = tri.get();
++            const uint32_t *k = keep.get(), *s = slot.get();
++            q.parallel_for(sycl::range<1>(F0), [=](sycl::id<1> id) {
++                const size_t i = id[0];
++                if (!k[i]) return;
++                const size_t o = s[i];
++                out[3 * o] = in[3 * i];
++                out[3 * o + 1] = in[3 * i + 1];
++                out[3 * o + 2] = in[3 * i + 2];
++            }).wait();
++        }
++
++        // 2. Sort the 3F directed edges by their undirected (min,max) key; the corner id rides along.
++        const size_t N = nf * 3;
++        Dev<uint64_t> keys(q, N);
++        Dev<uint32_t> corners(q, N);
++        {
++            const int32_t* t = tri.get();
++            uint64_t* kk = keys.get();
++            uint32_t* cc = corners.get();
++            q.parallel_for(sycl::range<1>(N), [=](sycl::id<1> id) {
++                const size_t c = id[0], f = c / 3, j = c % 3;
++                const uint32_t a = (uint32_t)t[c], b = (uint32_t)t[3 * f + (j + 1) % 3];
++                const uint32_t lo = a < b ? a : b, hi = a < b ? b : a;
++                kk[c] = ((uint64_t)lo << 32) | hi;
++                cc[c] = (uint32_t)c;
++            }).wait();
++        }
++        oneapi::dpl::sort_by_key(policy, keys.get(), keys.get() + N, corners.get());
++        q.wait();
++
++        // 3. Manifold edges are runs of exactly two corners; w=1 when both faces walk the edge the same way.
++        Dev<uint32_t> edge_f(q, N / 2 + 1), edge_g(q, N / 2 + 1), edge_w(q, N / 2 + 1), counters(q, 2);
++        q.memset(counters.get(), 0, 2 * sizeof(uint32_t)).wait();
++        {
++            const int32_t* t = tri.get();
++            const uint64_t* kk = keys.get();
++            const uint32_t* cc = corners.get();
++            uint32_t *ef = edge_f.get(), *eg = edge_g.get(), *ew = edge_w.get(), *ctr = counters.get();
++            q.parallel_for(sycl::range<1>(N), [=](sycl::id<1> id) {
++                const size_t i = id[0];
++                const bool start = i == 0 || kk[i] != kk[i - 1];
++                if (!start || i + 1 >= N || kk[i + 1] != kk[i] || (i + 2 < N && kk[i + 2] == kk[i])) return;
++                const uint32_t c0 = cc[i], c1 = cc[i + 1];
++                const size_t f0 = c0 / 3, f1 = c1 / 3;
++                const bool d0 = t[c0] < t[3 * f0 + (c0 % 3 + 1) % 3];
++                const bool d1 = t[c1] < t[3 * f1 + (c1 % 3 + 1) % 3];
++                const uint32_t w = d0 == d1 ? 1u : 0u;
++                const uint32_t slot_index = u32_ref(ctr[0]).fetch_add(1u);
++                ef[slot_index] = (uint32_t)f0;
++                eg[slot_index] = (uint32_t)f1;
++                ew[slot_index] = w;
++                if (w) u32_ref(ctr[1]).fetch_add(1u);
++            }).wait();
++        }
++        uint32_t counts[2] = {0, 0};
++        q.memcpy(counts, counters.get(), sizeof counts).wait();
++        const size_t edge_count = counts[0];
++        const uint32_t inconsistent = counts[1];
++
++        uint32_t flipped = 0;
++        if (inconsistent > 0) {
++            // 4. Parity union-find over faces. state = parent<<1 | (flip[x] ^ flip[parent]); roots hold parent==self.
++            // Hooking the larger root under the smaller makes each root the component's lowest face index, the
++            // CPU BFS seed, so flips match the CPU result exactly for orientable components.
++            Dev<uint64_t> state(q, nf);
++            Dev<uint32_t> changed(q, 1);
++            {
++                uint64_t* s = state.get();
++                q.parallel_for(sycl::range<1>(nf), [=](sycl::id<1> id) { s[id[0]] = (uint64_t)id[0] << 1; }).wait();
++            }
++            const uint32_t *ef = edge_f.get(), *eg = edge_g.get(), *ew = edge_w.get();
++            uint64_t* s = state.get();
++            uint32_t* ch = changed.get();
++            const auto compress = [&]() {
++                zero_u32(q, ch);
++                q.parallel_for(sycl::range<1>(nf), [=](sycl::id<1> id) {
++                    const size_t x = id[0];
++                    const uint64_t sx = u64_ref(s[x]).load();
++                    const uint64_t p = sx >> 1;
++                    if (p == x) return;
++                    const uint64_t sp = u64_ref(s[p]).load();
++                    const uint64_t pp = sp >> 1;
++                    if (pp == p) return;
++                    u64_ref(s[x]).store((pp << 1) | ((sx ^ sp) & 1u));
++                    u32_ref(*ch).store(1u);
++                }).wait();
++                return read_u32(q, ch) != 0;
++            };
++            const int max_rounds = 1 << 16;
++            int round = 0;
++            for (; round < max_rounds; ++round) {
++                zero_u32(q, ch);
++                q.parallel_for(sycl::range<1>(edge_count), [=](sycl::id<1> id) {
++                    const size_t e = id[0];
++                    uint32_t x[2] = {ef[e], eg[e]}, root[2], parity[2];
++                    for (int side = 0; side < 2; ++side) {
++                        uint32_t v = x[side], par = 0;
++                        for (;;) {
++                            const uint64_t sv = u64_ref(s[v]).load();
++                            const uint32_t p = (uint32_t)(sv >> 1);
++                            if (p == v) break;
++                            par ^= (uint32_t)(sv & 1u);
++                            v = p;
++                        }
++                        root[side] = v;
++                        parity[side] = par;
++                    }
++                    if (root[0] == root[1]) return;
++                    const uint32_t hi = root[0] > root[1] ? root[0] : root[1];
++                    const uint32_t lo = root[0] > root[1] ? root[1] : root[0];
++                    const uint64_t bit = (ew[e] ^ parity[0] ^ parity[1]) & 1u;
++                    uint64_t expected = (uint64_t)hi << 1;
++                    if (u64_ref(s[hi]).compare_exchange_strong(expected, ((uint64_t)lo << 1) | bit))
++                        u32_ref(*ch).store(1u);
++                }).wait();
++                const bool hooked = read_u32(q, ch) != 0;
++                compress();
++                if (!hooked) break;
++            }
++            if (round == max_rounds) return -2;
++            while (compress()) {}
++
++            Dev<uint32_t> flip_count(q, 1);
++            zero_u32(q, flip_count.get());
++            int32_t* t = tri.get();
++            uint32_t* fc = flip_count.get();
++            q.parallel_for(sycl::range<1>(nf), [=](sycl::id<1> id) {
++                const size_t f = id[0];
++                if (!(u64_ref(s[f]).load() & 1u)) return;
++                const int32_t tmp = t[3 * f + 1];
++                t[3 * f + 1] = t[3 * f + 2];
++                t[3 * f + 2] = tmp;
++                u32_ref(*fc).fetch_add(1u);
++            }).wait();
++            flipped = read_u32(q, fc);
++        }
++
++        q.memcpy(faces, tri.get(), nf * 3 * sizeof(int32_t)).wait();
++        if (flipped_out) *flipped_out = (int)flipped;
++        return (int)nf;
++    } catch (const sycl::exception& e) {
++        std::fprintf(stderr, "cumesh_sycl_clean_mesh: %s\n", e.what());
++        return -1;
++    } catch (const std::bad_alloc&) {
++        std::fprintf(stderr, "cumesh_sycl_clean_mesh: out of device memory\n");
++        return -1;
++    }
++}
+diff --git a/sycl/src/cleanup.cpp b/sycl/src/cleanup.cpp
+new file mode 100644
+index 0000000..03c4427
+--- /dev/null
++++ b/sycl/src/cleanup.cpp
+@@ -0,0 +1,200 @@
++// GPU mesh cleanup primitives: vertex welding and boundary-edge extraction.
++#include "common.h"
++#include "cumesh_sycl.h"
++
++#include <cmath>
++#include <cstdio>
++
++using namespace cumesh;
++
++namespace {
++
++constexpr int kCellBias = 1 << 20;
++
++inline uint64_t cell_key(int64_t x, int64_t y, int64_t z) {
++    return ((uint64_t)(x + kCellBias) << 42) | ((uint64_t)(y + kCellBias) << 21) | (uint64_t)(z + kCellBias);
++}
++
++inline int64_t clamp_cell(float v, float step) {
++    const float c = sycl::floor(v / step);
++    const float lim = (float)(kCellBias - 2);
++    return (int64_t)(c < -lim ? -lim : (c > lim ? lim : c));
++}
++
++}  // namespace
++
++// Merges vertices within `step` of each other. Each vertex joins the lowest-index vertex within reach (chains
++// resolve to their lowest member), which matches the greedy CPU weld except for chains longer than one step.
++extern "C" int cumesh_sycl_weld(float* verts, int V, int32_t* faces, int F, float step, int* out_V) {
++    sycl::queue* qp = queue_or_null();
++    if (!qp || V <= 0) return -1;
++    sycl::queue& q = *qp;
++    try {
++        auto policy = oneapi::dpl::execution::make_device_policy(q);
++        const size_t Vz = (size_t)V, C3 = (size_t)F * 3;
++        Dev<float> dv(q, Vz * 3);
++        Dev<int32_t> df(q, C3);
++        q.memcpy(dv.get(), verts, Vz * 3 * sizeof(float)).wait();
++        q.memcpy(df.get(), faces, C3 * sizeof(int32_t)).wait();
++
++        Dev<uint64_t> keys(q, Vz);
++        Dev<uint32_t> order(q, Vz);
++        {
++            const float* p = dv.get();
++            uint64_t* k = keys.get();
++            uint32_t* o = order.get();
++            launch(q, Vz, [=](sycl::id<1> id) {
++                const size_t v = id[0];
++                k[v] = cell_key(clamp_cell(p[3 * v], step), clamp_cell(p[3 * v + 1], step),
++                                clamp_cell(p[3 * v + 2], step));
++                o[v] = (uint32_t)v;
++            });
++        }
++        oneapi::dpl::sort_by_key(policy, keys.get(), keys.get() + Vz, order.get());
++        q.wait();
++
++        Dev<uint32_t> root(q, Vz);
++        {
++            const float* p = dv.get();
++            const uint64_t* k = keys.get();
++            const uint32_t* o = order.get();
++            uint32_t* r = root.get();
++            const float eps2 = step * step;
++            launch(q, Vz, [=](sycl::id<1> id) {
++                const size_t v = id[0];
++                const int64_t cx = clamp_cell(p[3 * v], step), cy = clamp_cell(p[3 * v + 1], step),
++                              cz = clamp_cell(p[3 * v + 2], step);
++                uint32_t best = (uint32_t)v;
++                for (int dz = -1; dz <= 1; ++dz)
++                    for (int dy = -1; dy <= 1; ++dy)
++                        for (int dx = -1; dx <= 1; ++dx) {
++                            const uint64_t target = cell_key(cx + dx, cy + dy, cz + dz);
++                            uint32_t lo = 0, hi = (uint32_t)Vz;
++                            while (lo < hi) {
++                                const uint32_t mid = (lo + hi) >> 1;
++                                if (k[mid] < target) lo = mid + 1; else hi = mid;
++                            }
++                            for (uint32_t s = lo; s < Vz && k[s] == target; ++s) {
++                                const uint32_t w = o[s];
++                                if (w >= best) continue;
++                                const float ex = p[3 * w] - p[3 * v], ey = p[3 * w + 1] - p[3 * v + 1],
++                                            ez = p[3 * w + 2] - p[3 * v + 2];
++                                if (ex * ex + ey * ey + ez * ez <= eps2) best = w;
++                            }
++                        }
++                r[v] = best;
++            });
++        }
++        // Chains point strictly downward, so pointer jumping converges.
++        Dev<uint32_t> changed(q, 1);
++        for (int iter = 0; iter < 64; ++iter) {
++            q.memset(changed.get(), 0, sizeof(uint32_t)).wait();
++            uint32_t* r = root.get();
++            uint32_t* ch = changed.get();
++            launch(q, Vz, [=](sycl::id<1> id) {
++                const size_t v = id[0];
++                const uint32_t a = r[v], b = r[a];
++                if (a != b) { r[v] = b; u32_ref(*ch).store(1u); }
++            });
++            if (read_u32(q, ch) == 0) break;
++        }
++
++        Dev<uint32_t> keep(q, Vz), slot(q, Vz);
++        {
++            const uint32_t* r = root.get();
++            uint32_t* kp = keep.get();
++            launch(q, Vz, [=](sycl::id<1> id) { kp[id[0]] = r[id[0]] == id[0] ? 1u : 0u; });
++        }
++        oneapi::dpl::exclusive_scan(policy, keep.get(), keep.get() + Vz, slot.get(), 0u);
++        q.wait();
++        uint32_t ls = 0, lk = 0;
++        q.memcpy(&ls, slot.get() + Vz - 1, 4).wait();
++        q.memcpy(&lk, keep.get() + Vz - 1, 4).wait();
++        const uint32_t nv = ls + lk;
++        Dev<float> ov(q, (size_t)nv * 3);
++        {
++            const float* p = dv.get();
++            const uint32_t *kp = keep.get(), *sl = slot.get(), *r = root.get();
++            float* o = ov.get();
++            launch(q, Vz, [=](sycl::id<1> id) {
++                const size_t v = id[0];
++                if (!kp[v]) return;
++                for (int k = 0; k < 3; ++k) o[3 * (size_t)sl[v] + k] = p[3 * v + k];
++            });
++            int32_t* f = df.get();
++            launch(q, C3, [=](sycl::id<1> id) { f[id[0]] = (int32_t)sl[r[f[id[0]]]]; });
++        }
++        q.memcpy(verts, ov.get(), (size_t)nv * 3 * sizeof(float)).wait();
++        q.memcpy(faces, df.get(), C3 * sizeof(int32_t)).wait();
++        *out_V = (int)nv;
++        return 0;
++    } catch (const sycl::exception& e) {
++        std::fprintf(stderr, "cumesh_sycl_weld: %s\n", e.what());
++        return -1;
++    } catch (const std::bad_alloc&) {
++        std::fprintf(stderr, "cumesh_sycl_weld: out of device memory\n");
++        return -1;
++    }
++}
++
++// Directed (a<<32|b) boundary edges: undirected edges used by exactly one face. Returns the count, or <0 on failure;
++// when the count exceeds `capacity` nothing is written and the count is still returned.
++extern "C" int64_t cumesh_sycl_boundary_edges(const int32_t* faces, int F, uint64_t* out, int64_t capacity) {
++    sycl::queue* qp = queue_or_null();
++    if (!qp || F <= 0) return -1;
++    sycl::queue& q = *qp;
++    try {
++        auto policy = oneapi::dpl::execution::make_device_policy(q);
++        const size_t C3 = (size_t)F * 3;
++        Dev<int32_t> df(q, C3);
++        q.memcpy(df.get(), faces, C3 * sizeof(int32_t)).wait();
++        Dev<uint64_t> keys(q, C3);
++        Dev<uint32_t> corner(q, C3);
++        {
++            const int32_t* f = df.get();
++            uint64_t* k = keys.get();
++            uint32_t* cc = corner.get();
++            launch(q, C3, [=](sycl::id<1> id) {
++                const size_t c = id[0], fi = c / 3, j = c % 3;
++                const uint32_t a = (uint32_t)f[c], b = (uint32_t)f[3 * fi + (j + 1) % 3];
++                const uint32_t lo = a < b ? a : b, hi = a < b ? b : a;
++                k[c] = ((uint64_t)lo << 32) | hi;
++                cc[c] = (uint32_t)c;
++            });
++        }
++        oneapi::dpl::sort_by_key(policy, keys.get(), keys.get() + C3, corner.get());
++        q.wait();
++        Dev<uint64_t> edges(q, C3);
++        Dev<uint32_t> count(q, 1);
++        q.memset(count.get(), 0, sizeof(uint32_t)).wait();
++        {
++            const int32_t* f = df.get();
++            const uint64_t* k = keys.get();
++            const uint32_t* cc = corner.get();
++            uint64_t* e = edges.get();
++            uint32_t* ct = count.get();
++            launch(q, C3, [=](sycl::id<1> id) {
++                const size_t i = id[0];
++                if (!(i == 0 || k[i] != k[i - 1])) return;
++                if (i + 1 < C3 && k[i + 1] == k[i]) return;
++                const size_t c = cc[i], fi = c / 3, j = c % 3;
++                const uint64_t a = (uint32_t)f[c], b = (uint32_t)f[3 * fi + (j + 1) % 3];
++                e[u32_ref(*ct).fetch_add(1u)] = (a << 32) | b;
++            });
++        }
++        const uint32_t n = read_u32(q, count.get());
++        // Atomic appends arrive in arbitrary order; sorting keeps the host-side loop walk reproducible.
++        if (n > 1) {
++            oneapi::dpl::sort(policy, edges.get(), edges.get() + n);
++            q.wait();
++        }
++        if ((int64_t)n <= capacity) q.memcpy(out, edges.get(), (size_t)n * sizeof(uint64_t)).wait();
++        return (int64_t)n;
++    } catch (const sycl::exception& e) {
++        std::fprintf(stderr, "cumesh_sycl_boundary_edges: %s\n", e.what());
++        return -1;
++    } catch (const std::bad_alloc&) {
++        std::fprintf(stderr, "cumesh_sycl_boundary_edges: out of device memory\n");
++        return -1;
++    }
++}
+diff --git a/sycl/src/common.h b/sycl/src/common.h
+new file mode 100644
+index 0000000..c1b1451
+--- /dev/null
++++ b/sycl/src/common.h
+@@ -0,0 +1,72 @@
++#pragma once
++#include "context.h"
++
++#include <oneapi/dpl/algorithm>
++#include <oneapi/dpl/execution>
++#include <oneapi/dpl/numeric>
++
++#include <cstdint>
++
++namespace cumesh {
++
++using u32_ref = sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::device,
++                                 sycl::access::address_space::global_space>;
++using u64_ref = sycl::atomic_ref<uint64_t, sycl::memory_order::relaxed, sycl::memory_scope::device,
++                                 sycl::access::address_space::global_space>;
++using f32_ref = sycl::atomic_ref<float, sycl::memory_order::relaxed, sycl::memory_scope::device,
++                                 sycl::access::address_space::global_space>;
++
++// Monotone float<->uint32 mapping so integer atomics can take min/max of floats.
++inline uint32_t float_to_ordered(float f) {
++    const uint32_t b = sycl::bit_cast<uint32_t>(f);
++    return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
++}
++inline float ordered_to_float(uint32_t k) {
++    const uint32_t b = (k & 0x80000000u) ? (k & 0x7fffffffu) : ~k;
++    return sycl::bit_cast<float>(b);
++}
++
++// A single device block carved up per call: many differently sized allocations cost more than the kernels.
++template <class T>
++struct Buf {
++    T* p;
++    T* get() const { return p; }
++};
++
++class Arena {
++public:
++    Arena(sycl::queue& q, size_t bytes) : q_(q), cap_(bytes), base_((char*)sycl::malloc_device(bytes, q)) {
++        if (!base_) throw std::bad_alloc();
++    }
++    ~Arena() { sycl::free(base_, q_); }
++    Arena(const Arena&) = delete;
++    Arena& operator=(const Arena&) = delete;
++    template <class T>
++    Buf<T> make(size_t count) {
++        const size_t start = (off_ + 255) & ~(size_t)255;
++        const size_t bytes = (count ? count : 1) * sizeof(T);
++        if (start + bytes > cap_) throw std::bad_alloc();
++        off_ = start + bytes;
++        return {reinterpret_cast<T*>(base_ + start)};
++    }
++    void reset() { off_ = 0; }
++
++private:
++    sycl::queue& q_;
++    size_t cap_, off_ = 0;
++    char* base_;
++};
++
++template <class K>
++void launch(sycl::queue& q, size_t n, K kernel) {
++    if (n == 0) return;
++    q.parallel_for(sycl::range<1>(n), kernel).wait();
++}
++
++inline uint32_t read_u32(sycl::queue& q, const uint32_t* device_value) {
++    uint32_t v = 0;
++    q.memcpy(&v, device_value, sizeof v).wait();
++    return v;
++}
++
++}  // namespace cumesh
+diff --git a/sycl/src/context.cpp b/sycl/src/context.cpp
+new file mode 100644
+index 0000000..55da673
+--- /dev/null
++++ b/sycl/src/context.cpp
+@@ -0,0 +1,49 @@
++#include "context.h"
++#include "cumesh_sycl.h"
++
++#include <cstdlib>
++#include <memory>
++#include <mutex>
++#include <string>
++#include <vector>
++
++namespace cumesh {
++
++sycl::queue* queue_or_null() {
++    static std::once_flag once;
++    static std::unique_ptr<sycl::queue> queue;
++    std::call_once(once, [] {
++        try {
++            // Probing every backend (OpenCL CPU/GPU) costs ~5s; Level Zero alone is instant.
++            setenv("ONEAPI_DEVICE_SELECTOR", "level_zero:gpu", 0);
++            std::vector<sycl::device> gpus = sycl::device::get_devices(sycl::info::device_type::gpu);
++            if (gpus.empty()) return;
++            size_t pick = 0;
++            if (const char* env = std::getenv("CUMESH_SYCL_DEVICE")) {
++                const long index = std::strtol(env, nullptr, 10);
++                if (index >= 0 && (size_t)index < gpus.size()) pick = (size_t)index;
++            } else {
++                // Prefer the most compute units: an iGPU reports system RAM as its memory size, so memory alone
++                // would pick it over a discrete card.
++                for (size_t i = 1; i < gpus.size(); ++i)
++                    if (gpus[i].get_info<sycl::info::device::max_compute_units>() >
++                        gpus[pick].get_info<sycl::info::device::max_compute_units>())
++                        pick = i;
++            }
++            queue = std::make_unique<sycl::queue>(gpus[pick]);
++        } catch (...) {
++            queue.reset();
++        }
++    });
++    return queue.get();
++}
++
++}  // namespace cumesh
++
++extern "C" int cumesh_sycl_available(void) { return cumesh::queue_or_null() != nullptr; }
++
++extern "C" const char* cumesh_sycl_device_name(void) {
++    static std::string name;
++    if (sycl::queue* q = cumesh::queue_or_null()) name = q->get_device().get_info<sycl::info::device::name>();
++    return name.c_str();
++}
+diff --git a/sycl/src/context.h b/sycl/src/context.h
+new file mode 100644
+index 0000000..5392471
+--- /dev/null
++++ b/sycl/src/context.h
+@@ -0,0 +1,31 @@
++#pragma once
++#include <sycl/sycl.hpp>
++
++#include <cstddef>
++#include <new>
++
++namespace cumesh {
++
++// nullptr when no GPU is available. CUMESH_SYCL_DEVICE=<index> overrides the default (largest-memory GPU).
++sycl::queue* queue_or_null();
++
++template <class T>
++class Dev {
++public:
++    Dev(sycl::queue& q, size_t count) : q_(q), count_(count) {
++        p_ = sycl::malloc_device<T>(count ? count : 1, q);
++        if (!p_) throw std::bad_alloc();
++    }
++    ~Dev() { if (p_) sycl::free(p_, q_); }
++    Dev(const Dev&) = delete;
++    Dev& operator=(const Dev&) = delete;
++    T* get() const { return p_; }
++    size_t size() const { return count_; }
++
++private:
++    sycl::queue& q_;
++    size_t count_;
++    T* p_ = nullptr;
++};
++
++}  // namespace cumesh
+diff --git a/sycl/src/dc.cpp b/sycl/src/dc.cpp
+new file mode 100644
+index 0000000..601ad58
+--- /dev/null
++++ b/sycl/src/dc.cpp
+@@ -0,0 +1,397 @@
++// SYCL port of trellis.cpp/src/remesh_dc.cpp: narrow-band UDF dual contouring around the source mesh.
++// Voxel order, dual-vertex rule and quad winding follow the CPU path; the grid is the same res^3 cell lattice.
++#include "bvh.h"
++#include "common.h"
++#include "cumesh_sycl.h"
++
++#include <chrono>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <memory>
++
++using namespace cumesh;
++
++namespace {
++
++struct DcResult {
++    std::unique_ptr<Dev<float>> verts;
++    std::unique_ptr<Dev<int32_t>> faces;
++    sycl::queue* q = nullptr;
++    int V = 0, F = 0;
++};
++
++struct Timer {
++    std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
++    bool on = std::getenv("CUMESH_PROFILE") != nullptr;
++    void lap(const char* label) {
++        const auto now = std::chrono::steady_clock::now();
++        if (on) std::printf("  [gpu-phase] dc %s: %.3fs\n", label, std::chrono::duration<double>(now - last).count());
++        last = now;
++    }
++};
++
++inline uint64_t cell_index(int x, int y, int z, int res) { return ((uint64_t)x * res + y) * res + z; }
++
++// Position of `target` in the ascending array, or -1.
++inline int64_t find_sorted(const uint64_t* a, uint32_t n, uint64_t target) {
++    uint32_t lo = 0, hi = n;
++    while (lo < hi) {
++        const uint32_t mid = (lo + hi) >> 1;
++        if (a[mid] < target) lo = mid + 1; else hi = mid;
++    }
++    return (lo < n && a[lo] == target) ? (int64_t)lo : -1;
++}
++
++}  // namespace
++
++extern "C" void* cumesh_sycl_remesh_dc(void* bvh_handle, int res, int band, int* out_V, int* out_F) {
++    *out_V = 0;
++    *out_F = 0;
++    sycl::queue* qp = queue_or_null();
++    if (!qp || !bvh_handle || res <= 0 || res > 1625) return nullptr;
++    sycl::queue& q = *qp;
++    auto* gb = static_cast<GpuBvh*>(bvh_handle);
++    try {
++        Timer timer;
++        auto policy = oneapi::dpl::execution::make_device_policy(q);
++        const BvhView view = gb->view();
++        const uint32_t F = gb->face_count;
++
++        const float scale = (float)(res + 3 * band) / (float)res;
++        const float cell = scale / (float)res;
++        const float eps = (float)band * cell;
++        const float keep = 0.87f * cell;
++        const int dil = band + 1;
++
++        // Candidate cells: every triangle's box dilated by band+1, marked in a res^3 bitset.
++        const uint64_t nbits = (uint64_t)res * res * res;
++        const size_t words = (size_t)((nbits + 63) / 64);
++        Dev<uint64_t> cand(q, words);
++        q.memset(cand.get(), 0, words * sizeof(uint64_t)).wait();
++        {
++            uint64_t* cb = cand.get();
++            launch(q, F, [=](sycl::id<1> id) {
++                const size_t f = id[0];
++                float bmin[3] = {1e30f, 1e30f, 1e30f}, bmax[3] = {-1e30f, -1e30f, -1e30f};
++                for (int j = 0; j < 3; ++j) {
++                    const float* p = &view.verts[3 * view.faces[3 * f + j]];
++                    for (int k = 0; k < 3; ++k) {
++                        bmin[k] = p[k] < bmin[k] ? p[k] : bmin[k];
++                        bmax[k] = p[k] > bmax[k] ? p[k] : bmax[k];
++                    }
++                }
++                int c0[3], c1[3];
++                for (int k = 0; k < 3; ++k) {
++                    c0[k] = (int)sycl::floor((bmin[k] / scale + 0.5f) * res) - dil;
++                    c1[k] = (int)sycl::floor((bmax[k] / scale + 0.5f) * res) + dil;
++                    c0[k] = c0[k] < 0 ? 0 : c0[k];
++                    c1[k] = c1[k] > res - 1 ? res - 1 : c1[k];
++                }
++                for (int x = c0[0]; x <= c1[0]; ++x)
++                    for (int y = c0[1]; y <= c1[1]; ++y)
++                        for (int z = c0[2]; z <= c1[2]; ++z) {
++                            const uint64_t i = cell_index(x, y, z, res);
++                            const uint64_t bit = 1ull << (i & 63);
++                            u64_ref slot(cb[i >> 6]);
++                            if (!(slot.load() & bit)) slot.fetch_or(bit);
++                        }
++            });
++        }
++        timer.lap("candidate cells");
++
++        // Expand the bitset to an ascending cell list.
++        Dev<uint32_t> wcount(q, words), woff(q, words);
++        {
++            const uint64_t* cb = cand.get();
++            uint32_t* wc = wcount.get();
++            launch(q, words, [=](sycl::id<1> id) { wc[id[0]] = (uint32_t)sycl::popcount(cb[id[0]]); });
++        }
++        oneapi::dpl::exclusive_scan(policy, wcount.get(), wcount.get() + words, woff.get(), 0u);
++        q.wait();
++        uint32_t last_off = 0, last_cnt = 0;
++        q.memcpy(&last_off, woff.get() + words - 1, 4).wait();
++        q.memcpy(&last_cnt, wcount.get() + words - 1, 4).wait();
++        const uint32_t Nc = last_off + last_cnt;
++        Dev<uint64_t> cells(q, Nc);
++        {
++            const uint64_t* cb = cand.get();
++            const uint32_t* wo = woff.get();
++            uint64_t* out = cells.get();
++            launch(q, words, [=](sycl::id<1> id) {
++                const size_t w = id[0];
++                uint64_t bits = cb[w];
++                uint32_t o = wo[w];
++                while (bits) {
++                    const uint64_t low = bits & (~bits + 1);
++                    out[o++] = ((uint64_t)w << 6) | (uint64_t)(63 - sycl::clz(low));
++                    bits ^= low;
++                }
++            });
++        }
++        timer.lap("candidate list");
++
++        // Active cells: |UDF(center) - eps| < keep.
++        Dev<uint32_t> aflag(q, Nc), aslot(q, Nc);
++        {
++            const uint64_t* cl = cells.get();
++            uint32_t* af = aflag.get();
++            launch(q, Nc, [=](sycl::id<1> id) {
++                const size_t i = id[0];
++                const uint64_t c = cl[i];
++                const int x = (int)(c / ((uint64_t)res * res)), y = (int)((c / res) % res), z = (int)(c % res);
++                const float p[3] = {((x + 0.5f) / res - 0.5f) * scale, ((y + 0.5f) / res - 0.5f) * scale,
++                                    ((z + 0.5f) / res - 0.5f) * scale};
++                const Hit h = bvh_closest(view, p, eps + keep);
++                af[i] = (h.face >= 0 && sycl::fabs(sycl::sqrt(h.d2) - eps) < keep) ? 1u : 0u;
++            });
++        }
++        oneapi::dpl::exclusive_scan(policy, aflag.get(), aflag.get() + Nc, aslot.get(), 0u);
++        q.wait();
++        uint32_t la = 0, lf = 0;
++        q.memcpy(&la, aslot.get() + Nc - 1, 4).wait();
++        q.memcpy(&lf, aflag.get() + Nc - 1, 4).wait();
++        const uint32_t Na = la + lf;
++        if (Na < 100) {
++            std::fprintf(stderr, "  remesh: only %u active voxels; skipping remesh\n", Na);
++            return nullptr;
++        }
++        Dev<uint64_t> acell(q, Na);
++        {
++            const uint64_t* cl = cells.get();
++            const uint32_t *af = aflag.get(), *as = aslot.get();
++            uint64_t* out = acell.get();
++            launch(q, Nc, [=](sycl::id<1> id) {
++                if (af[id[0]]) out[as[id[0]]] = cl[id[0]];
++            });
++        }
++        timer.lap("active voxels (UDF)");
++
++        // Grid vertices: the unique corners of the active voxels, found by sorting.
++        const uint64_t side = (uint64_t)res + 1;
++        const size_t NC8 = (size_t)Na * 8;
++        Dev<uint64_t> ckeys(q, NC8);
++        Dev<uint32_t> cids(q, NC8);
++        {
++            const uint64_t* ac = acell.get();
++            uint64_t* kk = ckeys.get();
++            uint32_t* ci = cids.get();
++            launch(q, NC8, [=](sycl::id<1> id) {
++                const size_t j = id[0], i = j >> 3;
++                const uint32_t m = (uint32_t)(j & 7);
++                const uint64_t c = ac[i];
++                const uint64_t x = c / ((uint64_t)res * res) + (m & 1), y = (c / res) % res + ((m >> 1) & 1),
++                               z = c % res + ((m >> 2) & 1);
++                kk[j] = (x * side + y) * side + z;
++                ci[j] = (uint32_t)j;
++            });
++        }
++        oneapi::dpl::sort_by_key(policy, ckeys.get(), ckeys.get() + NC8, cids.get());
++        q.wait();
++        Dev<uint32_t> cstart(q, NC8), cslot(q, NC8);
++        {
++            const uint64_t* kk = ckeys.get();
++            uint32_t* st = cstart.get();
++            launch(q, NC8, [=](sycl::id<1> id) {
++                const size_t j = id[0];
++                st[j] = (j == 0 || kk[j] != kk[j - 1]) ? 1u : 0u;
++            });
++        }
++        oneapi::dpl::inclusive_scan(policy, cstart.get(), cstart.get() + NC8, cslot.get());
++        q.wait();
++        uint32_t Nv = 0;
++        q.memcpy(&Nv, cslot.get() + NC8 - 1, 4).wait();
++        Dev<uint64_t> vkey(q, Nv);
++        Dev<uint32_t> c2v(q, NC8);
++        {
++            const uint64_t* kk = ckeys.get();
++            const uint32_t *ci = cids.get(), *sl = cslot.get(), *st = cstart.get();
++            uint64_t* vk = vkey.get();
++            uint32_t* map = c2v.get();
++            launch(q, NC8, [=](sycl::id<1> id) {
++                const size_t j = id[0];
++                map[ci[j]] = sl[j] - 1;
++                if (st[j]) vk[sl[j] - 1] = kk[j];
++            });
++        }
++        // The sorted corner lists are no longer needed; release them before the field is evaluated.
++        timer.lap("corner table");
++
++        Dev<float> fvert(q, Nv);
++        {
++            const uint64_t* vk = vkey.get();
++            float* fv = fvert.get();
++            launch(q, Nv, [=](sycl::id<1> id) {
++                const size_t i = id[0];
++                const uint64_t k = vk[i];
++                const uint64_t x = k / (side * side), y = (k / side) % side, z = k % side;
++                const float p[3] = {((float)x / res - 0.5f) * scale, ((float)y / res - 0.5f) * scale,
++                                    ((float)z / res - 0.5f) * scale};
++                const Hit h = bvh_closest(view, p, eps + 2 * cell);
++                fv[i] = (h.face >= 0 ? sycl::sqrt(h.d2) : eps + 2 * cell) - eps;
++            });
++        }
++        timer.lap("grid-vertex UDF");
++
++        // Dual vertex per voxel (mean of edge crossings) and ownership of its three far edges.
++        Dev<float> dual(q, (size_t)Na * 3);
++        Dev<int8_t> owned(q, (size_t)Na * 3);
++        {
++            const uint64_t* ac = acell.get();
++            const uint32_t* map = c2v.get();
++            const float* fv = fvert.get();
++            float* du = dual.get();
++            int8_t* ow = owned.get();
++            launch(q, Na, [=](sycl::id<1> id) {
++                const size_t i = id[0];
++                const uint64_t c = ac[i];
++                const int vx = (int)(c / ((uint64_t)res * res)), vy = (int)((c / res) % res), vz = (int)(c % res);
++                float fc[8];
++                for (int m = 0; m < 8; ++m) fc[m] = fv[map[8 * i + m]];
++                float sum[3] = {0, 0, 0};
++                int cnt = 0;
++                for (int axis = 0; axis < 3; ++axis)
++                    for (int u = 0; u < 2; ++u)
++                        for (int v = 0; v < 2; ++v) {
++                            int a0[3] = {0, 0, 0};
++                            a0[(axis + 1) % 3] += u;
++                            a0[(axis + 2) % 3] += v;
++                            const int m0 = a0[0] | (a0[1] << 1) | (a0[2] << 2);
++                            const int m1 = m0 | (1 << axis);
++                            const float v1 = fc[m0], v2 = fc[m1];
++                            const bool c12 = v1 < 0 && v2 >= 0, c21 = v1 >= 0 && v2 < 0;
++                            if (c12 || c21) {
++                                const float t = -v1 / (v2 - v1);
++                                float pt[3] = {(float)(vx + a0[0]), (float)(vy + a0[1]), (float)(vz + a0[2])};
++                                pt[axis] += t;
++                                for (int k = 0; k < 3; ++k) sum[k] += pt[k];
++                                ++cnt;
++                            }
++                            if (u == 1 && v == 1) ow[3 * i + axis] = c12 ? 1 : (c21 ? -1 : 0);
++                        }
++                if (cnt) { for (int k = 0; k < 3; ++k) du[3 * i + k] = sum[k] / cnt; }
++                else { du[3 * i] = vx + 0.5f; du[3 * i + 1] = vy + 0.5f; du[3 * i + 2] = vz + 0.5f; }
++            });
++        }
++        timer.lap("dual vertices");
++
++        // Quads per owned crossing edge, in voxel then axis order.
++        Dev<uint32_t> qcount(q, Na), qoff(q, Na);
++        Dev<uint8_t> used(q, Na);
++        q.memset(used.get(), 0, Na).wait();
++        const auto quad_voxels = [](const uint64_t* ac, uint32_t n, int res_, uint64_t c, int axis, int64_t* q4) {
++            constexpr int OFF[3][4][3] = {
++                {{0, 0, 0}, {0, 0, 1}, {0, 1, 1}, {0, 1, 0}},
++                {{0, 0, 0}, {1, 0, 0}, {1, 0, 1}, {0, 0, 1}},
++                {{0, 0, 0}, {0, 1, 0}, {1, 1, 0}, {1, 0, 0}},
++            };
++            const int vx = (int)(c / ((uint64_t)res_ * res_)), vy = (int)((c / res_) % res_), vz = (int)(c % res_);
++            for (int k = 0; k < 4; ++k) {
++                const int x = vx + OFF[axis][k][0], y = vy + OFF[axis][k][1], z = vz + OFF[axis][k][2];
++                if (x >= res_ || y >= res_ || z >= res_) return false;
++                q4[k] = find_sorted(ac, n, cell_index(x, y, z, res_));
++                if (q4[k] < 0) return false;
++            }
++            return true;
++        };
++        {
++            const uint64_t* ac = acell.get();
++            const int8_t* ow = owned.get();
++            uint32_t* qc = qcount.get();
++            launch(q, Na, [=](sycl::id<1> id) {
++                const size_t i = id[0];
++                uint32_t n = 0;
++                for (int axis = 0; axis < 3; ++axis) {
++                    if (!ow[3 * i + axis]) continue;
++                    int64_t q4[4];
++                    if (quad_voxels(ac, Na, res, ac[i], axis, q4)) ++n;
++                }
++                qc[i] = n;
++            });
++        }
++        oneapi::dpl::exclusive_scan(policy, qcount.get(), qcount.get() + Na, qoff.get(), 0u);
++        q.wait();
++        uint32_t lq = 0, lc = 0;
++        q.memcpy(&lq, qoff.get() + Na - 1, 4).wait();
++        q.memcpy(&lc, qcount.get() + Na - 1, 4).wait();
++        const uint32_t Q = lq + lc;
++        if (Q == 0) return nullptr;
++        Dev<int32_t> qfaces(q, (size_t)Q * 6);
++        {
++            const uint64_t* ac = acell.get();
++            const int8_t* ow = owned.get();
++            const uint32_t* qo = qoff.get();
++            int32_t* qf = qfaces.get();
++            uint8_t* us = used.get();
++            launch(q, Na, [=](sycl::id<1> id) {
++                const size_t i = id[0];
++                uint32_t slot = qo[i];
++                for (int axis = 0; axis < 3; ++axis) {
++                    const int dir = ow[3 * i + axis];
++                    if (!dir) continue;
++                    int64_t q4[4];
++                    if (!quad_voxels(ac, Na, res, ac[i], axis, q4)) continue;
++                    // Fixed diagonal q0-q2, winding from the crossing direction.
++                    const int sn[6] = {0, 1, 2, 0, 2, 3}, sp[6] = {0, 2, 1, 0, 3, 2};
++                    for (int k = 0; k < 6; ++k) qf[6 * (size_t)slot + k] = (int32_t)q4[dir > 0 ? sp[k] : sn[k]];
++                    for (int k = 0; k < 4; ++k) us[q4[k]] = 1;
++                    ++slot;
++                }
++            });
++        }
++        timer.lap("quad assembly");
++
++        // Compact the referenced dual vertices and map them back to world coordinates.
++        Dev<uint32_t> uflag(q, Na), uslot(q, Na);
++        {
++            const uint8_t* us = used.get();
++            uint32_t* uf = uflag.get();
++            launch(q, Na, [=](sycl::id<1> id) { uf[id[0]] = us[id[0]] ? 1u : 0u; });
++        }
++        oneapi::dpl::exclusive_scan(policy, uflag.get(), uflag.get() + Na, uslot.get(), 0u);
++        q.wait();
++        uint32_t lu = 0, lg = 0;
++        q.memcpy(&lu, uslot.get() + Na - 1, 4).wait();
++        q.memcpy(&lg, uflag.get() + Na - 1, 4).wait();
++        const uint32_t NV = lu + lg;
++        auto result = std::make_unique<DcResult>();
++        result->q = &q;
++        result->verts = std::make_unique<Dev<float>>(q, (size_t)NV * 3);
++        result->faces = std::make_unique<Dev<int32_t>>(q, (size_t)Q * 6);
++        {
++            const uint32_t *uf = uflag.get(), *usl = uslot.get();
++            const float* du = dual.get();
++            float* ov = result->verts->get();
++            launch(q, Na, [=](sycl::id<1> id) {
++                const size_t i = id[0];
++                if (!uf[i]) return;
++                for (int k = 0; k < 3; ++k) ov[3 * (size_t)usl[i] + k] = (du[3 * i + k] / res - 0.5f) * scale;
++            });
++            const int32_t* qf = qfaces.get();
++            int32_t* of = result->faces->get();
++            launch(q, (size_t)Q * 6, [=](sycl::id<1> id) { of[id[0]] = (int32_t)usl[qf[id[0]]]; });
++        }
++        result->V = (int)NV;
++        result->F = (int)Q * 2;
++        timer.lap("compact");
++        *out_V = result->V;
++        *out_F = result->F;
++        std::printf("  remesh_dc gpu: %u active voxels -> V=%d F=%d (eps=%.4g)\n", Na, result->V, result->F, (double)eps);
++        return result.release();
++    } catch (const sycl::exception& e) {
++        std::fprintf(stderr, "cumesh_sycl_remesh_dc: %s\n", e.what());
++    } catch (const std::bad_alloc&) {
++        std::fprintf(stderr, "cumesh_sycl_remesh_dc: out of device memory\n");
++    }
++    return nullptr;
++}
++
++extern "C" int cumesh_sycl_remesh_dc_read(void* handle, float* out_verts, int32_t* out_faces) {
++    if (!handle) return -1;
++    auto* r = static_cast<DcResult*>(handle);
++    r->q->memcpy(out_verts, r->verts->get(), (size_t)r->V * 3 * sizeof(float)).wait();
++    r->q->memcpy(out_faces, r->faces->get(), (size_t)r->F * 3 * sizeof(int32_t)).wait();
++    return 0;
++}
++
++extern "C" void cumesh_sycl_remesh_dc_free(void* handle) { delete static_cast<DcResult*>(handle); }
+diff --git a/sycl/src/decimate_qem.cpp b/sycl/src/decimate_qem.cpp
+new file mode 100644
+index 0000000..82b2b9b
+--- /dev/null
++++ b/sycl/src/decimate_qem.cpp
+@@ -0,0 +1,501 @@
++// SYCL port of trellis.cpp/src/decimate_qem.cpp (CuMesh QEM edge-collapse). Same rounds, same per-round
++// phases; vertex-face adjacency is built by sorting so incident-face order matches the CPU exactly.
++#include "context.h"
++#include "common.h"
++#include "cumesh_sycl.h"
++
++#include <oneapi/dpl/algorithm>
++#include <oneapi/dpl/execution>
++#include <oneapi/dpl/numeric>
++
++#include <algorithm>
++#include <chrono>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <limits>
++#include <memory>
++
++namespace {
++
++using cumesh::Dev;
++using cumesh::Arena;
++using cumesh::u32_ref;
++using cumesh::u64_ref;
++
++struct V3 { float x, y, z; };
++inline V3 sub(const V3& a, const V3& b) { return {a.x - b.x, a.y - b.y, a.z - b.z}; }
++inline V3 cross(const V3& a, const V3& b) { return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x}; }
++inline float dot(const V3& a, const V3& b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
++inline float nrm2(const V3& a) { return dot(a, a); }
++
++inline uint64_t pack_cost(uint32_t id, float c) {
++    const uint32_t bits = sycl::bit_cast<uint32_t>(c);
++    return ((uint64_t)bits << 32) | id;
++}
++
++struct MeshView {
++    const float* verts;
++    const int32_t* faces;
++    const uint32_t* vs;   // first/one-past-last slot of each vertex in v2f
++    const uint32_t* ve;
++    const uint32_t* v2f;
++    V3 at(int i) const { return {verts[3 * i], verts[3 * i + 1], verts[3 * i + 2]}; }
++};
++
++// Shape metric over the faces around `keep` with `other` removed; false when a face flips.
++inline bool process(const MeshView& m, int keep, int other, const V3& vn, float& skinny, int& ntri) {
++    for (uint32_t j = m.vs[keep]; j < m.ve[keep]; ++j) {
++        const uint32_t f = m.v2f[j];
++        const int x = m.faces[3 * f], y = m.faces[3 * f + 1], z = m.faces[3 * f + 2];
++        if (x == other || y == other || z == other) continue;
++        const V3 a = m.at(x), b = m.at(y), c = m.at(z);
++        const V3 na = (x == keep) ? vn : a, nb = (y == keep) ? vn : b, nc = (z == keep) ? vn : c;
++        const V3 on = cross(sub(b, a), sub(c, a));
++        const V3 ne1 = sub(nb, na), ne2 = sub(nc, na), nn = cross(ne1, ne2);
++        if (dot(on, nn) < 0.f) return false;
++        const float narea = 0.5f * sycl::sqrt(nrm2(nn));
++        float denom = nrm2(sub(nc, nb)) + nrm2(ne1) + nrm2(ne2);
++        if (denom < 1e-12f) denom = 1e-12f;
++        const float sm = 4.0f * 1.7320508f * narea / denom;
++        const float clamped = sm < 0.f ? 0.f : (sm > 1.f ? 1.f : sm);
++        skinny += 1.0f - clamped;
++        ntri++;
++    }
++    return true;
++}
++
++template <class K>
++void run(sycl::queue& q, size_t n, K kernel) {
++    if (n == 0) return;
++    q.parallel_for(sycl::range<1>(n), kernel).wait();
++}
++
++uint32_t last_plus(sycl::queue& q, const uint32_t* flags, const uint32_t* slots, size_t n) {
++    uint32_t a = 0, b = 0;
++    q.memcpy(&a, slots + n - 1, 4).wait();
++    q.memcpy(&b, flags + n - 1, 4).wait();
++    return a + b;
++}
++
++// Wall time per round phase, printed at the end when CUMESH_PROFILE is set.
++struct PhaseClock {
++    static constexpr int kCount = 9;
++    double total[kCount] = {};
++    std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
++    void lap(int phase) {
++        const auto now = std::chrono::steady_clock::now();
++        total[phase] += std::chrono::duration<double>(now - last).count();
++        last = now;
++    }
++};
++PhaseClock g_clock;
++const char* const kPhaseNames[PhaseClock::kCount] = {"adjacency", "edge table", "quadrics", "edge cost", "propagate",
++                                                     "winners", "collapse", "compact vertices", "compact faces"};
++
++struct Mesh {
++    float* verts = nullptr;
++    int32_t* faces = nullptr;
++    float* spare_verts = nullptr;   // compaction target; swapped with `verts` each round
++    int32_t* spare_faces = nullptr;
++    uint32_t V = 0, F = 0;
++};
++
++// One simplify round: rebuilds adjacency and edges, scores edges, collapses the independent winners, compacts.
++void simplify_round(sycl::queue& q, Arena& arena, Mesh& mesh, float lam_len, float lam_skinny, float thresh) {
++    auto policy = oneapi::dpl::execution::make_device_policy(q);
++    arena.reset();
++    const uint32_t V = mesh.V, F = mesh.F;
++    const size_t C = (size_t)F * 3;
++    g_clock.last = std::chrono::steady_clock::now();
++
++    // vertex -> incident faces: sort (vertex, face) pairs, then mark each vertex's run.
++    auto vkeys = arena.make<uint64_t>(C);
++    {
++        const int32_t* faces = mesh.faces;
++        uint64_t* k = vkeys.get();
++        run(q, C, [=](sycl::id<1> id) {
++            const size_t c = id[0];
++            k[c] = ((uint64_t)(uint32_t)faces[c] << 32) | (uint32_t)(c / 3);
++        });
++    }
++    oneapi::dpl::sort(policy, vkeys.get(), vkeys.get() + C);
++    q.wait();
++    auto vs = arena.make<uint32_t>(V); auto ve = arena.make<uint32_t>(V); auto v2f = arena.make<uint32_t>(C);
++    q.memset(vs.get(), 0, (size_t)V * 4).wait();
++    q.memset(ve.get(), 0, (size_t)V * 4).wait();
++    {
++        const uint64_t* k = vkeys.get();
++        uint32_t *s = vs.get(), *e = ve.get(), *f = v2f.get();
++        run(q, C, [=](sycl::id<1> id) {
++            const size_t j = id[0];
++            const uint32_t v = (uint32_t)(k[j] >> 32);
++            f[j] = (uint32_t)(k[j] & 0xffffffffu);
++            if (j == 0 || (uint32_t)(k[j - 1] >> 32) != v) s[v] = (uint32_t)j;
++            if (j + 1 == C || (uint32_t)(k[j + 1] >> 32) != v) e[v] = (uint32_t)j + 1;
++        });
++    }
++
++    g_clock.lap(0);
++    // unique undirected edges sorted by (low, high), with face counts (saturating at 255).
++    auto ekeys = arena.make<uint64_t>(C);
++    {
++        const int32_t* faces = mesh.faces;
++        uint64_t* k = ekeys.get();
++        run(q, C, [=](sycl::id<1> id) {
++            const size_t c = id[0], f = c / 3, j = c % 3;
++            const uint32_t a = (uint32_t)faces[c], b = (uint32_t)faces[3 * f + (j + 1) % 3];
++            const uint32_t lo = a < b ? a : b, hi = a < b ? b : a;
++            k[c] = ((uint64_t)lo << 32) | hi;
++        });
++    }
++    oneapi::dpl::sort(policy, ekeys.get(), ekeys.get() + C);
++    q.wait();
++    auto estart = arena.make<uint32_t>(C); auto eslot = arena.make<uint32_t>(C);
++    {
++        const uint64_t* k = ekeys.get();
++        uint32_t* st = estart.get();
++        run(q, C, [=](sycl::id<1> id) {
++            const size_t i = id[0];
++            st[i] = (i == 0 || k[i] != k[i - 1]) ? 1u : 0u;
++        });
++    }
++    oneapi::dpl::exclusive_scan(policy, estart.get(), estart.get() + C, eslot.get(), 0u);
++    q.wait();
++    const uint32_t E = last_plus(q, estart.get(), eslot.get(), C);
++    auto edges = arena.make<uint64_t>(E);
++    auto ecount = arena.make<uint8_t>(E);
++    {
++        const uint64_t* k = ekeys.get();
++        const uint32_t *st = estart.get(), *sl = eslot.get();
++        uint64_t* ed = edges.get();
++        uint8_t* ec = ecount.get();
++        run(q, C, [=](sycl::id<1> id) {
++            const size_t i = id[0];
++            if (!st[i]) return;
++            size_t j = i;
++            while (j < C && k[j] == k[i]) ++j;
++            ed[sl[i]] = k[i];
++            ec[sl[i]] = (uint8_t)((j - i) < 255 ? (j - i) : 255);
++        });
++    }
++    auto boundary = arena.make<uint8_t>(V);
++    q.memset(boundary.get(), 0, V).wait();
++    {
++        const uint64_t* ed = edges.get();
++        const uint8_t* ec = ecount.get();
++        uint8_t* bd = boundary.get();
++        run(q, E, [=](sycl::id<1> id) {
++            const size_t t = id[0];
++            if (ec[t] == 1) {
++                bd[ed[t] >> 32] = 1;
++                bd[ed[t] & 0xffffffffu] = 1;
++            }
++        });
++    }
++
++    g_clock.lap(1);
++    const MeshView view{mesh.verts, mesh.faces, vs.get(), ve.get(), v2f.get()};
++
++    // per-vertex quadrics
++    auto qem = arena.make<float>((size_t)V * 10);
++    {
++        float* out = qem.get();
++        run(q, V, [=](sycl::id<1> id) {
++            const int i = (int)id[0];
++            float e[10] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
++            for (uint32_t j = view.vs[i]; j < view.ve[i]; ++j) {
++                const uint32_t f = view.v2f[j];
++                const V3 a = view.at(view.faces[3 * f]), b = view.at(view.faces[3 * f + 1]), c = view.at(view.faces[3 * f + 2]);
++                V3 n = cross(sub(b, a), sub(c, a));
++                const float ln = sycl::sqrt(nrm2(n));
++                if (ln > 1e-20f) { n.x /= ln; n.y /= ln; n.z /= ln; }
++                const float pa = n.x, pb = n.y, pc = n.z, pd = -dot(n, a);
++                e[0] += pa * pa; e[1] += pa * pb; e[2] += pa * pc; e[3] += pa * pd;
++                e[4] += pb * pb; e[5] += pb * pc; e[6] += pb * pd;
++                e[7] += pc * pc; e[8] += pc * pd; e[9] += pd * pd;
++            }
++            for (int k = 0; k < 10; ++k) out[(size_t)i * 10 + k] = e[k];
++        });
++    }
++
++    g_clock.lap(2);
++    // collapse cost + target position per edge
++    auto cost = arena.make<float>(E); auto vnew = arena.make<float>((size_t)E * 3);
++    {
++        const uint64_t* ed = edges.get();
++        const uint8_t* bd = boundary.get();
++        const float* qm = qem.get();
++        float *cs = cost.get(), *vn = vnew.get();
++        run(q, E, [=](sycl::id<1> id) {
++            const size_t t = id[0];
++            const int e0 = (int)(ed[t] >> 32), e1 = (int)(ed[t] & 0xffffffffu);
++            const V3 v0 = view.at(e0), v1 = view.at(e1);
++            float w0 = 0.5f;
++            if (bd[e0] && !bd[e1]) w0 = 1.0f;
++            else if (!bd[e0] && bd[e1]) w0 = 0.0f;
++            const V3 v = {v0.x * w0 + v1.x * (1 - w0), v0.y * w0 + v1.y * (1 - w0), v0.z * w0 + v1.z * (1 - w0)};
++            vn[3 * t] = v.x; vn[3 * t + 1] = v.y; vn[3 * t + 2] = v.z;
++            const float el2 = nrm2(sub(v1, v0));
++            float s[10];
++            for (int k = 0; k < 10; ++k) s[k] = qm[(size_t)e0 * 10 + k] + qm[(size_t)e1 * 10 + k];
++            float c = s[0] * v.x * v.x + 2 * s[1] * v.x * v.y + 2 * s[2] * v.x * v.z + 2 * s[3] * v.x
++                    + s[4] * v.y * v.y + 2 * s[5] * v.y * v.z + 2 * s[6] * v.y
++                    + s[7] * v.z * v.z + 2 * s[8] * v.z + s[9];
++            c += lam_len * el2;
++            float skinny = 0.f;
++            int ntri = 0;
++            const bool ok = process(view, e0, e1, v, skinny, ntri) && process(view, e1, e0, v, skinny, ntri);
++            if (!ok) { cs[t] = std::numeric_limits<float>::infinity(); return; }
++            if (ntri > 0) skinny /= ntri;
++            c += lam_skinny * skinny * el2;
++            cs[t] = c;
++        });
++    }
++
++    g_clock.lap(3);
++    // min (cost,id) over every edge touching a face's three vertices
++    auto vmin = arena.make<uint64_t>(V); auto prop = arena.make<uint64_t>(F);
++    q.fill(vmin.get(), UINT64_MAX, V).wait();
++    {
++        const uint64_t* ed = edges.get();
++        const float* cs = cost.get();
++        uint64_t* vm = vmin.get();
++        run(q, E, [=](sycl::id<1> id) {
++            const size_t t = id[0];
++            const uint64_t p = pack_cost((uint32_t)t, cs[t]);
++            u64_ref(vm[ed[t] >> 32]).fetch_min(p);
++            u64_ref(vm[ed[t] & 0xffffffffu]).fetch_min(p);
++        });
++        const uint64_t* vmc = vmin.get();
++        uint64_t* pr = prop.get();
++        run(q, F, [=](sycl::id<1> id) {
++            const size_t f = id[0];
++            const uint64_t a = vmc[view.faces[3 * f]], b = vmc[view.faces[3 * f + 1]], c = vmc[view.faces[3 * f + 2]];
++            pr[f] = std::min(std::min(a, b), c);
++        });
++    }
++
++    g_clock.lap(4);
++    // edges that win every incident face and are under the threshold
++    auto wflag = arena.make<uint32_t>(E);
++    {
++        const uint64_t* ed = edges.get();
++        const float* cs = cost.get();
++        const uint64_t* pr = prop.get();
++        uint32_t* wf = wflag.get();
++        run(q, E, [=](sycl::id<1> id) {
++            const size_t t = id[0];
++            uint32_t own = 0;
++            if (cs[t] <= thresh) {
++                const uint64_t p = pack_cost((uint32_t)t, cs[t]);
++                const int e0 = (int)(ed[t] >> 32), e1 = (int)(ed[t] & 0xffffffffu);
++                own = 1;
++                for (uint32_t j = view.vs[e0]; j < view.ve[e0] && own; ++j) if (pr[view.v2f[j]] != p) own = 0;
++                for (uint32_t j = view.vs[e1]; j < view.ve[e1] && own; ++j) if (pr[view.v2f[j]] != p) own = 0;
++            }
++            wf[t] = own;
++        });
++    }
++
++    g_clock.lap(5);
++    // Winners share no face or vertex, so every collapse is independent.
++    auto vdead = arena.make<uint8_t>(V); auto fdead = arena.make<uint8_t>(F);
++    q.memset(vdead.get(), 0, V).wait();
++    q.memset(fdead.get(), 0, F).wait();
++    {
++        const uint64_t* ed = edges.get();
++        const float* vn = vnew.get();
++        const uint32_t* wf = wflag.get();
++        float* verts = mesh.verts;
++        int32_t* faces = mesh.faces;
++        uint8_t *vd = vdead.get(), *fd = fdead.get();
++        run(q, E, [=](sycl::id<1> id) {
++            const size_t t = id[0];
++            if (!wf[t]) return;
++            const int e0 = (int)(ed[t] >> 32), e1 = (int)(ed[t] & 0xffffffffu);
++            verts[3 * e0] = vn[3 * t]; verts[3 * e0 + 1] = vn[3 * t + 1]; verts[3 * e0 + 2] = vn[3 * t + 2];
++            vd[e1] = 1;
++            for (uint32_t j = view.vs[e0]; j < view.ve[e0]; ++j) {
++                const uint32_t f = view.v2f[j];
++                if (faces[3 * f] == e1 || faces[3 * f + 1] == e1 || faces[3 * f + 2] == e1) fd[f] = 1;
++            }
++            for (uint32_t j = view.vs[e1]; j < view.ve[e1]; ++j) {
++                const uint32_t f = view.v2f[j];
++                for (int k = 0; k < 3; ++k) if (faces[3 * f + k] == e1) faces[3 * f + k] = e0;
++            }
++        });
++    }
++
++    g_clock.lap(6);
++    // compact vertices and faces, preserving order
++    auto valive = arena.make<uint32_t>(V); auto vslot = arena.make<uint32_t>(V);
++    {
++        const uint8_t* vd = vdead.get();
++        uint32_t* va = valive.get();
++        run(q, V, [=](sycl::id<1> id) { va[id[0]] = vd[id[0]] ? 0u : 1u; });
++    }
++    oneapi::dpl::exclusive_scan(policy, valive.get(), valive.get() + V, vslot.get(), 0u);
++    q.wait();
++    const uint32_t nV = last_plus(q, valive.get(), vslot.get(), V);
++    float* new_verts = mesh.spare_verts;
++    {
++        const uint32_t *va = valive.get(), *vsl = vslot.get();
++        const float* old = mesh.verts;
++        float* out = new_verts;
++        run(q, V, [=](sycl::id<1> id) {
++            const size_t i = id[0];
++            if (!va[i]) return;
++            out[3 * vsl[i]] = old[3 * i]; out[3 * vsl[i] + 1] = old[3 * i + 1]; out[3 * vsl[i] + 2] = old[3 * i + 2];
++        });
++    }
++    g_clock.lap(7);
++    auto fkeep = arena.make<uint32_t>(F); auto fslot = arena.make<uint32_t>(F);
++    {
++        const int32_t* faces = mesh.faces;
++        const uint8_t *fd = fdead.get(), *vd = vdead.get();
++        const uint32_t* vsl = vslot.get();
++        uint32_t* fk = fkeep.get();
++        run(q, F, [=](sycl::id<1> id) {
++            const size_t f = id[0];
++            uint32_t keep = 0;
++            if (!fd[f]) {
++                const int a = faces[3 * f], b = faces[3 * f + 1], c = faces[3 * f + 2];
++                const bool alive = !vd[a] && !vd[b] && !vd[c];
++                const uint32_t ma = vsl[a], mb = vsl[b], mc = vsl[c];
++                keep = (alive && ma != mb && mb != mc && ma != mc) ? 1u : 0u;
++            }
++            fk[f] = keep;
++        });
++    }
++    oneapi::dpl::exclusive_scan(policy, fkeep.get(), fkeep.get() + F, fslot.get(), 0u);
++    q.wait();
++    const uint32_t nF = last_plus(q, fkeep.get(), fslot.get(), F);
++    int32_t* new_faces = mesh.spare_faces;
++    {
++        const int32_t* faces = mesh.faces;
++        const uint32_t *fk = fkeep.get(), *fsl = fslot.get(), *vsl = vslot.get();
++        int32_t* out = new_faces;
++        run(q, F, [=](sycl::id<1> id) {
++            const size_t f = id[0];
++            if (!fk[f]) return;
++            const size_t o = fsl[f];
++            out[3 * o] = (int32_t)vsl[faces[3 * f]];
++            out[3 * o + 1] = (int32_t)vsl[faces[3 * f + 1]];
++            out[3 * o + 2] = (int32_t)vsl[faces[3 * f + 2]];
++        });
++    }
++    g_clock.lap(8);
++    mesh.spare_verts = mesh.verts;
++    mesh.spare_faces = mesh.faces;
++    mesh.verts = new_verts;
++    mesh.faces = new_faces;
++    mesh.V = nV;
++    mesh.F = nF;
++}
++
++}  // namespace
++
++extern "C" int cumesh_sycl_decimate_qem(const float* verts, int V0, const int32_t* faces, int F0, int target_faces,
++                                        float* out_verts, int* out_V, int32_t* out_faces, int* out_F, int* rounds_out,
++                                        float* thresh_out) {
++    sycl::queue* qp = cumesh::queue_or_null();
++    if (!qp || V0 <= 0 || F0 <= 0) return -1;
++    sycl::queue& q = *qp;
++    try {
++        auto policy = oneapi::dpl::execution::make_device_policy(q);
++        g_clock = PhaseClock();
++        Mesh mesh;
++        mesh.V = (uint32_t)V0;
++        mesh.F = (uint32_t)F0;
++        Dev<float> vbuf0(q, (size_t)V0 * 3), vbuf1(q, (size_t)V0 * 3);
++        Dev<int32_t> fbuf0(q, (size_t)F0 * 3), fbuf1(q, (size_t)F0 * 3);
++        mesh.verts = vbuf0.get();
++        mesh.faces = fbuf0.get();
++        mesh.spare_verts = vbuf1.get();
++        mesh.spare_faces = fbuf1.get();
++        q.memcpy(mesh.verts, verts, (size_t)V0 * 3 * sizeof(float)).wait();
++        q.memcpy(mesh.faces, faces, (size_t)F0 * 3 * sizeof(int32_t)).wait();
++        // Upper bound of the live buffers in round one (every undirected edge counted as 3 per face).
++        const size_t c0 = (size_t)F0 * 3;
++        Arena arena(q, c0 * 64 + (size_t)V0 * 96 + (size_t)F0 * 64 + (1u << 20));
++
++        float thresh = 1e-8f;
++        const float lam_len = 1e-2f, lam_skinny = 1e-3f;
++        int prevF = (int)mesh.F, stalls = 0, rounds = 0;
++        for (int round = 0; round < 400 && (int)mesh.F > target_faces; ++round) {
++            ++rounds;
++            simplify_round(q, arena, mesh, lam_len, lam_skinny, thresh);
++            if ((int)mesh.F <= target_faces) break;
++            const int removed = prevF - (int)mesh.F;
++            if (removed <= 0) { if (++stalls >= 2) { thresh *= 10.0f; stalls = 0; } }
++            else { stalls = 0; if ((float)removed / prevF < 1e-2f) thresh *= 10.0f; }
++            prevF = (int)mesh.F;
++            if (thresh > 1e12f) break;
++        }
++
++        // Renumber referenced vertices by first appearance in the face list, as the CPU does.
++        const uint32_t V = mesh.V, F = mesh.F;
++        const size_t C = (size_t)F * 3;
++        Dev<uint32_t> first(q, V), used(q, V), uslot(q, V);
++        q.fill(first.get(), 0xffffffffu, V).wait();
++        {
++            const int32_t* f = mesh.faces;
++            uint32_t* fi = first.get();
++            run(q, C, [=](sycl::id<1> id) { u32_ref(fi[f[id[0]]]).fetch_min((uint32_t)id[0]); });
++            uint32_t* us = used.get();
++            run(q, V, [=](sycl::id<1> id) { us[id[0]] = fi[id[0]] != 0xffffffffu ? 1u : 0u; });
++        }
++        oneapi::dpl::exclusive_scan(policy, used.get(), used.get() + V, uslot.get(), 0u);
++        q.wait();
++        const uint32_t nV = last_plus(q, used.get(), uslot.get(), V);
++        Dev<uint32_t> ukey(q, nV), uvert(q, nV), newid(q, V);
++        {
++            const uint32_t *us = used.get(), *usl = uslot.get(), *fi = first.get();
++            uint32_t *uk = ukey.get(), *uv = uvert.get();
++            run(q, V, [=](sycl::id<1> id) {
++                const size_t v = id[0];
++                if (!us[v]) return;
++                uk[usl[v]] = fi[v];
++                uv[usl[v]] = (uint32_t)v;
++            });
++        }
++        oneapi::dpl::sort_by_key(policy, ukey.get(), ukey.get() + nV, uvert.get());
++        q.wait();
++        Dev<float> fverts(q, (size_t)nV * 3);
++        Dev<int32_t> ffaces(q, C);
++        {
++            const uint32_t* uv = uvert.get();
++            uint32_t* ni = newid.get();
++            const float* old = mesh.verts;
++            float* out = fverts.get();
++            run(q, nV, [=](sycl::id<1> id) {
++                const size_t i = id[0];
++                const uint32_t v = uv[i];
++                ni[v] = (uint32_t)i;
++                out[3 * i] = old[3 * v]; out[3 * i + 1] = old[3 * v + 1]; out[3 * i + 2] = old[3 * v + 2];
++            });
++            const int32_t* f = mesh.faces;
++            const uint32_t* nic = newid.get();
++            int32_t* of = ffaces.get();
++            run(q, C, [=](sycl::id<1> id) { of[id[0]] = (int32_t)nic[f[id[0]]]; });
++        }
++        q.memcpy(out_verts, fverts.get(), (size_t)nV * 3 * sizeof(float)).wait();
++        q.memcpy(out_faces, ffaces.get(), C * sizeof(int32_t)).wait();
++        *out_V = (int)nV;
++        *out_F = (int)F;
++        if (std::getenv("CUMESH_PROFILE"))
++            for (int p = 0; p < PhaseClock::kCount; ++p)
++                std::printf("  [gpu-phase] qem %s: %.3fs\n", kPhaseNames[p], g_clock.total[p]);
++        if (rounds_out) *rounds_out = rounds;
++        if (thresh_out) *thresh_out = thresh;
++        return 0;
++    } catch (const sycl::exception& e) {
++        std::fprintf(stderr, "cumesh_sycl_decimate_qem: %s\n", e.what());
++        return -1;
++    } catch (const std::bad_alloc&) {
++        std::fprintf(stderr, "cumesh_sycl_decimate_qem: out of device memory\n");
++        return -1;
++    }
++}
+diff --git a/sycl/test/bvh_test.cpp b/sycl/test/bvh_test.cpp
+new file mode 100644
+index 0000000..d49b26c
+--- /dev/null
++++ b/sycl/test/bvh_test.cpp
+@@ -0,0 +1,100 @@
++// Checks the device BVH against brute force on a jittered icosphere. Exit code 0 on success.
++#include "cumesh_sycl.h"
++
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <map>
++#include <random>
++#include <vector>
++
++namespace {
++
++void subdivide(std::vector<float>& v, std::vector<int32_t>& f) {
++    std::map<std::pair<int, int>, int> mid;
++    std::vector<int32_t> out;
++    const auto midpoint = [&](int a, int b) {
++        const auto key = std::make_pair(std::min(a, b), std::max(a, b));
++        auto it = mid.find(key);
++        if (it != mid.end()) return it->second;
++        float p[3];
++        for (int k = 0; k < 3; ++k) p[k] = 0.5f * (v[3 * a + k] + v[3 * b + k]);
++        const float l = std::sqrt(p[0] * p[0] + p[1] * p[1] + p[2] * p[2]);
++        const int idx = (int)(v.size() / 3);
++        for (int k = 0; k < 3; ++k) v.push_back(p[k] / l);
++        mid[key] = idx;
++        return idx;
++    };
++    for (size_t i = 0; i < f.size(); i += 3) {
++        const int a = f[i], b = f[i + 1], c = f[i + 2];
++        const int ab = midpoint(a, b), bc = midpoint(b, c), ca = midpoint(c, a);
++        out.insert(out.end(), {a, ab, ca, b, bc, ab, c, ca, bc, ab, bc, ca});
++    }
++    f.swap(out);
++}
++
++void closest_brute(const float* p, const float* a, const float* b, const float* c, float* out) {
++    // Dense sampling of the triangle is enough to bound the exact distance from above.
++    double best = 1e30;
++    for (int i = 0; i <= 24; ++i)
++        for (int j = 0; j <= 24 - i; ++j) {
++            const double u = i / 24.0, v = j / 24.0, w = 1 - u - v;
++            double q[3], d2 = 0;
++            for (int k = 0; k < 3; ++k) {
++                q[k] = u * b[k] + v * c[k] + w * a[k];
++                d2 += (q[k] - p[k]) * (q[k] - p[k]);
++            }
++            if (d2 < best) { best = d2; for (int k = 0; k < 3; ++k) out[k] = (float)q[k]; }
++        }
++}
++
++}  // namespace
++
++int main() {
++    if (!cumesh_sycl_available()) { std::printf("no GPU\n"); return 2; }
++    std::printf("device: %s\n", cumesh_sycl_device_name());
++    const float t = (1.f + std::sqrt(5.f)) / 2.f;
++    std::vector<float> v = {-1, t, 0, 1, t, 0, -1, -t, 0, 1, -t, 0, 0, -1, t, 0, 1, t, 0, -1, -t, 0, 1, -t, t, 0, -1, t, 0, 1, -t, 0, -1, -t, 0, 1};
++    for (size_t i = 0; i < v.size(); i += 3) {
++        const float l = std::sqrt(v[i] * v[i] + v[i + 1] * v[i + 1] + v[i + 2] * v[i + 2]);
++        for (int k = 0; k < 3; ++k) v[i + k] /= l;
++    }
++    std::vector<int32_t> f = {0, 11, 5, 0, 5, 1, 0, 1, 7, 0, 7, 10, 0, 10, 11, 1, 5, 9, 5, 11, 4, 11, 10, 2, 10, 7, 6, 7, 1, 8,
++                              3, 9, 4, 3, 4, 2, 3, 2, 6, 3, 6, 8, 3, 8, 9, 4, 9, 5, 2, 4, 11, 6, 2, 10, 8, 6, 7, 9, 8, 1};
++    for (int i = 0; i < 4; ++i) subdivide(v, f);
++    std::mt19937 rng(7);
++    std::uniform_real_distribution<float> jitter(0.9f, 1.1f);
++    for (size_t i = 0; i < v.size(); i += 3) { const float s = jitter(rng); for (int k = 0; k < 3; ++k) v[i + k] *= s; }
++    const int V = (int)(v.size() / 3), F = (int)(f.size() / 3);
++    std::printf("mesh: V=%d F=%d\n", V, F);
++
++    void* bvh = cumesh_sycl_bvh_build(v.data(), V, f.data(), F);
++    if (!bvh) { std::printf("build failed\n"); return 1; }
++
++    const int Q = 300;
++    std::uniform_real_distribution<float> coord(-1.6f, 1.6f);
++    std::vector<float> pts(Q * 3);
++    for (auto& x : pts) x = coord(rng);
++    std::vector<int32_t> face(Q);
++    std::vector<float> point(Q * 3), d2(Q);
++    if (cumesh_sycl_bvh_closest(bvh, pts.data(), Q, 1e30f, face.data(), point.data(), d2.data()) != 0) return 1;
++
++    int bad = 0;
++    for (int i = 0; i < Q; ++i) {
++        double best = 1e30;
++        for (int fi = 0; fi < F; ++fi) {
++            float q[3];
++            closest_brute(&pts[3 * i], &v[3 * f[3 * fi]], &v[3 * f[3 * fi + 1]], &v[3 * f[3 * fi + 2]], q);
++            double d = 0;
++            for (int k = 0; k < 3; ++k) d += (q[k] - pts[3 * i + k]) * (q[k] - pts[3 * i + k]);
++            if (d < best) best = d;
++        }
++        // The sampled brute force is an upper bound; the exact answer must not exceed it and stay close.
++        if (d2[i] > best * 1.0001 + 1e-9 || d2[i] < best * 0.9 - 1e-6 || face[i] < 0) {
++            if (bad++ < 5) std::printf("query %d: gpu d2=%g brute d2=%g face=%d\n", i, d2[i], best, face[i]);
++        }
++    }
++    cumesh_sycl_bvh_free(bvh);
++    std::printf("%s (%d/%d mismatches)\n", bad ? "FAIL" : "PASS", bad, Q);
++    return bad ? 1 : 0;
++}

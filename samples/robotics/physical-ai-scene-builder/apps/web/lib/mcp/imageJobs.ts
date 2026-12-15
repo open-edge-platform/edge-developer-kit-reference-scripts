@@ -25,6 +25,7 @@ interface ImageJob {
   imageId: string;
   imageName: string;
   pipelineType: ImageTo3dPipelineType;
+  maxFaces: number;
   status: JobStatus;
   stage: string;
   logs: string[];
@@ -121,12 +122,21 @@ export function getImageJob(editorToken: string, jobId: string): ImageJobSummary
  */
 export async function startImageJob(
   editorToken: string,
-  input: { requestId: string; imageId: string; pipelineType: ImageTo3dPipelineType },
+  input: {
+    requestId: string;
+    imageId: string;
+    pipelineType: ImageTo3dPipelineType;
+    maxFaces: number;
+  },
 ): Promise<ImageJobSummary> {
   const session = sessionFor(editorToken);
   const existing = [...session.jobs.values()].find((job) => job.requestId === input.requestId);
   if (existing) {
-    if (existing.imageId !== input.imageId || existing.pipelineType !== input.pipelineType) {
+    if (
+      existing.imageId !== input.imageId ||
+      existing.pipelineType !== input.pipelineType ||
+      existing.maxFaces !== input.maxFaces
+    ) {
       throw new Error('requestId was already used for a different command.');
     }
     return jobSummary(existing);
@@ -159,6 +169,7 @@ export async function startImageJob(
     imageId: image.id,
     imageName: image.file.name,
     pipelineType: input.pipelineType,
+    maxFaces: input.maxFaces,
     status: 'running',
     stage: 'Starting…',
     logs: [],
@@ -177,6 +188,7 @@ export async function startImageJob(
   runImageTo3d({
     image: image.file,
     pipelineType: input.pipelineType,
+    maxFaces: input.maxFaces,
     timeoutMs,
     signal: job.controller.signal,
     send: (event) => {

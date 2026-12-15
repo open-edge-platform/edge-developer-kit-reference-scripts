@@ -28,6 +28,12 @@ readonly TRELLIS_REPOSITORY='https://github.com/microsoft/trellis.2.git'
 readonly TRELLIS_COMMIT='75fbf0183001ed9876c8dbb35de6b68552ee08bd'
 readonly TRELLIS_PROJECT='services/trellis2-runtime'
 readonly TRELLIS_PATCH='services/trellis2-intel-xpu.patch'
+readonly CUMESH_REPOSITORY='https://github.com/JeffreyXiang/CuMesh.git'
+readonly CUMESH_COMMIT='12289e1062f0603f2f0d0771b02e1395d247f26f'
+readonly CUMESH_PROJECT='services/cumesh-sycl'
+readonly CUMESH_PATCH='services/cumesh-intel-sycl.patch'
+readonly ONEAPI_DEFAULT_ROOT='/opt/intel/oneapi'
+readonly OMIX_GUIDE_URL='https://dgpu-docs.intel.com/getting-started/installing-omix.html'
 readonly TRELLIS_IMAGE_MODEL='facebook/dinov3-vitl16-pretrain-lvd1689m'
 
 # --- Helpers -----------------------------------------------------------------
@@ -136,14 +142,17 @@ check_uv() {
   require_command uv 'uv is required. Install it from https://docs.astral.sh/uv/.'
 }
 
-prepare_trellis_source() {
-  local checkout="$TRELLIS_PROJECT"
-  local patch_file="$SCRIPT_DIR/$TRELLIS_PATCH"
-  local marker="$checkout/.intel-xpu-patch.sha256"
+# Clones <repository> at <commit> into <checkout>, applies <patch_rel>, and records the patch hash in
+# <marker_name>. An existing checkout is reused only when its commit and patch hash both match.
+# usage: prepare_pinned_source <label> <repository> <commit> <checkout> <patch_rel> <marker_name> <temp_prefix> <submodules:true|false>
+prepare_pinned_source() {
+  local label="$1" repository="$2" commit="$3" checkout="$4" patch_rel="$5" marker_name="$6" temp_prefix="$7" submodules="$8"
+  local patch_file="$SCRIPT_DIR/$patch_rel"
+  local marker="$checkout/$marker_name"
   local patch_hash actual_commit='' actual_patch_hash=''
   local parent temp_dir worktree
 
-  [[ -f "$patch_file" ]] || fail "Missing TRELLIS.2 patch file: $TRELLIS_PATCH"
+  [[ -f "$patch_file" ]] || fail "Missing $label patch file: $patch_rel"
   patch_hash="$(git hash-object "$patch_file")"
 
   if [[ -d "$checkout/.git" ]]; then
@@ -151,40 +160,51 @@ prepare_trellis_source() {
     if [[ -f "$marker" ]]; then
       IFS= read -r actual_patch_hash < "$marker" || true
     fi
-    if [[ "$actual_commit" == "$TRELLIS_COMMIT" && "$actual_patch_hash" == "$patch_hash" ]]; then
-      step 'Using the existing pinned, Intel-patched TRELLIS.2 checkout.'
+    if [[ "$actual_commit" == "$commit" && "$actual_patch_hash" == "$patch_hash" ]]; then
+      step "Using the existing pinned, Intel-patched $label checkout."
       return
     fi
-    fail "An incompatible TRELLIS.2 checkout already exists at $checkout; move it aside and re-run setup."
+    fail "An incompatible $label checkout already exists at $checkout; move it aside and re-run setup."
   fi
 
-  [[ ! -e "$checkout" ]] || fail "TRELLIS.2 runtime path already exists and is not a Git checkout: $checkout"
+  [[ ! -e "$checkout" ]] || fail "$label runtime path already exists and is not a Git checkout: $checkout"
 
   parent="${checkout%/*}"
   mkdir -p "$parent"
-  temp_dir="$(mktemp -d "$parent/.trellis2-setup.XXXXXX")" || fail 'Could not create a temporary TRELLIS.2 checkout directory.'
+  temp_dir="$(mktemp -d "$parent/$temp_prefix.XXXXXX")" || fail "Could not create a temporary $label checkout directory."
   worktree="$temp_dir/checkout"
 
   if ! (
     git init --quiet "$worktree" \
-      && git -C "$worktree" remote add origin "$TRELLIS_REPOSITORY" \
-      && git -C "$worktree" fetch --quiet --depth 1 origin "$TRELLIS_COMMIT" \
+      && git -C "$worktree" remote add origin "$repository" \
+      && git -C "$worktree" fetch --quiet --depth 1 origin "$commit" \
       && git -C "$worktree" checkout --quiet --detach FETCH_HEAD \
-      && git -C "$worktree" submodule update --init --recursive \
+      && { [[ "$submodules" != true ]] || git -C "$worktree" submodule update --init --recursive; } \
       && git -C "$worktree" apply --check --whitespace=fix "$patch_file" \
       && git -C "$worktree" apply --whitespace=fix "$patch_file" \
-      && printf '%s\n' "$patch_hash" > "$worktree/.intel-xpu-patch.sha256"
+      && printf '%s\n' "$patch_hash" > "$worktree/$marker_name"
   ); then
     rm -rf -- "$temp_dir"
-    fail 'Could not fetch and prepare the pinned TRELLIS.2 source. Check network access and the patch bundle.'
+    fail "Could not fetch and prepare the pinned $label source. Check network access and the patch bundle."
   fi
 
   if ! mv -- "$worktree" "$checkout"; then
     rm -rf -- "$temp_dir"
-    fail "Could not install the TRELLIS.2 checkout at $checkout."
+    fail "Could not install the $label checkout at $checkout."
   fi
   rmdir -- "$temp_dir"
-  step "Prepared Intel-patched TRELLIS.2 at $checkout."
+  step "Prepared Intel-patched $label at $checkout."
+}
+
+prepare_trellis_source() {
+  prepare_pinned_source 'TRELLIS.2' "$TRELLIS_REPOSITORY" "$TRELLIS_COMMIT" "$TRELLIS_PROJECT" "$TRELLIS_PATCH" \
+    '.intel-xpu-patch.sha256' '.trellis2-setup' true
+}
+
+# The SYCL sources live in the patch's sycl/ folder; the upstream CUDA code is never built.
+prepare_cumesh_source() {
+  prepare_pinned_source 'CuMesh' "$CUMESH_REPOSITORY" "$CUMESH_COMMIT" "$CUMESH_PROJECT" "$CUMESH_PATCH" \
+    '.intel-sycl-patch.sha256' '.cumesh-setup' false
 }
 
 # Reports each package as [ok]/[missing]; appends missing apt package names
@@ -215,6 +235,12 @@ check_system_packages() {
     report_package pkg-config 'pkg-config' true
   else
     report_package pkg-config 'pkg-config' false
+  fi
+
+  if command -v cmake >/dev/null 2>&1; then
+    report_package cmake 'cmake' true
+  else
+    report_package cmake 'cmake (builds the SYCL GPU postprocess backend)' false
   fi
 
   if command -v python3 >/dev/null 2>&1 \
@@ -253,13 +279,71 @@ check_virtual_camera_driver() {
   fi
 }
 
+# Loads the oneAPI environment when installed but not yet sourced in this shell.
+load_oneapi_environment() {
+  local setvars="${ONEAPI_ROOT:-$ONEAPI_DEFAULT_ROOT}/setvars.sh"
+
+  command -v icpx >/dev/null 2>&1 && return 0
+  [[ -f "$setvars" ]] || return 0
+  # setvars.sh reads unset variables and may return non-zero, which `set -eu` would turn into a fatal error.
+  set +eu
+  # shellcheck disable=SC1090
+  source "$setvars" >/dev/null 2>&1
+  set -eu
+}
+
+# The SYCL GPU postprocess backend is built with the DPC++ compiler, oneDPL, and oneTBB that Intel OMIX installs.
+check_oneapi() {
+  local root missing=0
+
+  step 'Checking the Intel OMIX components (oneAPI compiler and libraries)...'
+  load_oneapi_environment
+  root="${ONEAPI_ROOT:-$ONEAPI_DEFAULT_ROOT}"
+
+  if command -v icpx >/dev/null 2>&1; then
+    printf '  [ok]      Intel oneAPI DPC++/C++ Compiler (icpx)\n'
+  else
+    printf '  [missing] Intel oneAPI DPC++/C++ Compiler (icpx)\n'
+    missing=1
+  fi
+
+  if [[ -f "$root/dpl/latest/include/oneapi/dpl/algorithm" ]]; then
+    printf '  [ok]      Intel oneAPI DPC++ Library (oneDPL)\n'
+  else
+    printf '  [missing] Intel oneAPI DPC++ Library (oneDPL)\n'
+    missing=1
+  fi
+
+  if [[ -f "$root/tbb/latest/include/tbb/tbb.h" ]]; then
+    printf '  [ok]      Intel oneAPI Threading Building Blocks (oneTBB)\n'
+  else
+    printf '  [missing] Intel oneAPI Threading Building Blocks (oneTBB)\n'
+    missing=1
+  fi
+
+  if ((missing)); then
+    printf '\nIntel OMIX is not installed or incomplete (components not found under %s).\n' "$root" >&2
+    printf 'Install it with the commands below. Guide: %s\n\n' "$OMIX_GUIDE_URL" >&2
+    printf '  sudo apt update && sudo apt install -y gnupg wget\n' >&2
+    printf '  wget -qO - https://repositories.intel.com/gpu/intel-graphics.key | sudo gpg --yes --dearmor --output /usr/share/keyrings/intel-graphics.gpg\n' >&2
+    printf '  . /etc/os-release\n' >&2
+    printf "  echo \"deb [arch=amd64 signed-by=/usr/share/keyrings/intel-graphics.gpg] https://repositories.intel.com/gpu/ubuntu \${VERSION_CODENAME}/intel-omix/0.5 unified\" | sudo tee /etc/apt/sources.list.d/intel-gpu-\${VERSION_CODENAME}.list\n" >&2
+    printf '  sudo apt update && sudo apt install -y intel-omix-dev\n\n' >&2
+    printf 'If apt reports version conflicts, remove other Intel repositories (the kobuk-team PPA and\n' >&2
+    printf 'apt.repos.intel.com); see the Troubleshooting section of the guide.\n' >&2
+    printf 'Setup sources %s/setvars.sh itself. If OMIX is installed elsewhere, set ONEAPI_ROOT.\n' "$root" >&2
+    fail 'install Intel OMIX as described above and re-run setup.'
+  fi
+}
+
 check_prerequisites() {
   check_node
   check_npm
   check_docker
   check_uv
-  require_command git 'Git is required to fetch the TRELLIS.2 source.'
+  require_command git 'Git is required to fetch the TRELLIS.2 and CuMesh sources.'
   check_system_packages
+  check_oneapi
   check_virtual_camera_driver
 }
 
@@ -407,12 +491,27 @@ build_app() {
   npm run build
 }
 
+# The SYCL mesh/bake kernels move the TRELLIS.2 postprocess onto the Intel GPU; check_oneapi has already
+# confirmed the toolchain, so a build failure stops setup.
+build_gpu_postprocess() {
+  local build_dir="$CUMESH_PROJECT/build"
+
+  step 'Building the SYCL GPU postprocess backend...'
+  if ! { cmake -S "$CUMESH_PROJECT/sycl" -B "$build_dir" -DCMAKE_CXX_COMPILER=icpx -DCMAKE_BUILD_TYPE=Release >/dev/null \
+    && cmake --build "$build_dir" --target cumesh_sycl --parallel; }; then
+    fail 'Could not build the SYCL GPU postprocess backend; see the build output above.'
+  fi
+  step 'SYCL GPU postprocess backend built.'
+}
+
 # --- Main --------------------------------------------------------------------
 
 main() {
   check_prerequisites
   download_trellis_image_model
   prepare_trellis_source
+  prepare_cumesh_source
+  build_gpu_postprocess
   ensure_root_env
   prepare_web_env
   install_npm_dependencies

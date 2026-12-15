@@ -3,7 +3,12 @@
 
 import { z } from 'zod';
 
-import { IMAGE_TO_3D_PIPELINE_TYPES } from '@/lib/scenes/imageTo3dApi';
+import {
+  IMAGE_TO_3D_DEFAULT_FACES,
+  IMAGE_TO_3D_MAX_FACES,
+  IMAGE_TO_3D_MIN_FACES,
+  IMAGE_TO_3D_PIPELINE_TYPES,
+} from '@/lib/scenes/imageTo3dApi';
 
 import { HOME_POSE_UNITS } from './homePose';
 import { OBJECT_CATEGORY_NAMES } from './objectCategories';
@@ -515,6 +520,15 @@ export const imageJobStartSchema = z.object({
     .enum(IMAGE_TO_3D_PIPELINE_TYPES)
     .default('512')
     .describe('Quality: 512 is fastest; 1024, 1024_cascade, and 1536_cascade take longer.'),
+  maxFaces: z
+    .number()
+    .int()
+    .min(IMAGE_TO_3D_MIN_FACES)
+    .max(IMAGE_TO_3D_MAX_FACES)
+    .default(IMAGE_TO_3D_DEFAULT_FACES)
+    .describe(
+      'Maximum triangles in the generated object, 10,000 to 1,000,000. Lower is lighter in the browser; 200,000 is the default.',
+    ),
 });
 
 export const imageJobInputSchema = z.object({

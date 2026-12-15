@@ -51,3 +51,7 @@ integrations/python/benchmarks/fixtures
 # Pinned TRELLIS.2 checkout created by setup.sh
 /services/trellis2-runtime/
 /services/.trellis2-setup.*/
+
+# Pinned CuMesh checkout (with the SYCL patch applied) created by setup.sh
+/services/cumesh-sycl/
+/services/.cumesh-setup.*/

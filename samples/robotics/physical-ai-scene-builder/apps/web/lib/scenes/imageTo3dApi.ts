@@ -6,6 +6,20 @@ import type { Obj2MjcfConversion } from './obj2mjcfApi';
 export const IMAGE_TO_3D_PIPELINE_TYPES = ['512', '1024', '1024_cascade', '1536_cascade'] as const;
 export type ImageTo3dPipelineType = (typeof IMAGE_TO_3D_PIPELINE_TYPES)[number];
 
+export const IMAGE_TO_3D_MIN_FACES = 10_000;
+export const IMAGE_TO_3D_MAX_FACES = 1_000_000;
+export const IMAGE_TO_3D_DEFAULT_FACES = 200_000;
+export const IMAGE_TO_3D_FACES_STEP = 10_000;
+
+export function isValidImageTo3dFaces(value: unknown): value is number {
+  return (
+    typeof value === 'number' &&
+    Number.isInteger(value) &&
+    value >= IMAGE_TO_3D_MIN_FACES &&
+    value <= IMAGE_TO_3D_MAX_FACES
+  );
+}
+
 export const IMAGE_TO_3D_MAX_BYTES = 20 * 1024 * 1024;
 export const IMAGE_TO_3D_MIME_TYPES = ['image/png', 'image/jpeg', 'image/webp'];
 /** Why an image cannot be generated from, or null when it is a supported PNG/JPEG/WebP. */
@@ -90,15 +104,18 @@ export async function stopImageTo3dService(): Promise<TrellisServiceState> {
 export async function convertImageTo3d({
   image,
   pipelineType,
+  maxFaces = IMAGE_TO_3D_DEFAULT_FACES,
   onEvent,
 }: {
   image: File;
   pipelineType: ImageTo3dPipelineType;
+  maxFaces?: number;
   onEvent?: (event: ImageTo3dEvent) => void;
 }): Promise<Obj2MjcfConversion> {
   const body = new FormData();
   body.append('image', image);
   body.append('pipelineType', pipelineType);
+  body.append('maxFaces', String(maxFaces));
 
   const response = await fetch('/api/assets/image-to-3d', { method: 'POST', body });
 
