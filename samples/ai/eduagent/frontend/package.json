@@ -1,0 +1,45 @@
+{
+  "name": "eduagent",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "next dev --hostname 0.0.0.0 --port 8080",
+    "build": "next build",
+    "start": "next start --hostname 0.0.0.0 --port 8080",
+    "migrate:create": "payload migrate:create",
+    "lint": "eslint",
+    "test:e2e": "playwright test"
+  },
+  "dependencies": {
+    "@payloadcms/db-sqlite": "^3.95.0",
+    "@payloadcms/next": "^3.95.0",
+    "jspdf": "^4.2.1",
+    "lucide-react": "^1.23.0",
+    "next": "^16.1.7",
+    "payload": "^3.95.0",
+    "react": "^19.2.3",
+    "react-dom": "^19.2.3",
+    "uuid": "^14.0.1",
+    "write-excel-file": "4.1.1",
+    "yaml": "^2.9.1"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.66.0",
+    "@tailwindcss/postcss": "^4",
+    "@types/node": "^26.0.0",
+    "@types/react": "^19",
+    "@types/react-dom": "^19",
+    "eslint": "^9.39.5",
+    "eslint-config-next": "^16.1.7",
+    "eslint-config-prettier": "^10.1.5",
+    "eslint-plugin-prettier": "^5.4.1",
+    "tailwindcss": "^4",
+    "typescript": "^6.0.0"
+  },
+  "overrides": {
+    "dompurify": "^3.4.9",
+    "undici": "^7.29.0",
+    "esbuild": "^0.28.1"
+  }
+}
