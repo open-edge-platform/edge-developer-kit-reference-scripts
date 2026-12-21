@@ -16,6 +16,8 @@ import { editorProjectId, isEditorConnected, onEditorDisconnect } from './bridge
 const MAX_SHARED_ROBOTS = 2;
 const MAX_JOBS = 20;
 const ZIP_MAGIC = [0x50, 0x4b, 0x03, 0x04];
+/** Files that can be a robot's entry point; meshes and textures are not. */
+const ROBOT_FILE = /\.(xml|mjcf|usd|usda|usdc|usdz)$/i;
 
 export type SharedRobotSource = 'editor' | 'agent';
 interface SharedRobot {
@@ -48,6 +50,8 @@ interface RobotSession {
   robots: Map<string, SharedRobot>;
   jobs: Map<string, RobotImportJob>;
   uploading: number;
+  /** Imports run one at a time; each new job waits for this. */
+  queue: Promise<void>;
 }
 
 const globalRobots = globalThis as typeof globalThis & {
@@ -63,7 +67,7 @@ onEditorDisconnect((editorToken) => {
   robotSessions.delete(editorToken);
   for (const job of session?.jobs.values() ?? []) job.controller.abort();
   for (const robot of session?.robots.values() ?? []) {
-    void rm(robot.directory, { recursive: true, force: true });
+    rm(robot.directory, { recursive: true, force: true }).catch(() => undefined);
   }
 });
 
@@ -79,11 +83,11 @@ function removeStaleShares(): Promise<void> {
 
 function sessionFor(editorToken: string): RobotSession {
   if (!isEditorConnected(editorToken)) {
-    throw new Error('MCP connection expired. Disable and enable MCP again.');
+    throw new Error('MCP connection expired. Turn MCP on again.');
   }
   let session = robotSessions.get(editorToken);
   if (!session) {
-    session = { robots: new Map(), jobs: new Map(), uploading: 0 };
+    session = { robots: new Map(), jobs: new Map(), uploading: 0, queue: Promise.resolve() };
     robotSessions.set(editorToken, session);
   }
   return session;
@@ -91,7 +95,7 @@ function sessionFor(editorToken: string): RobotSession {
 
 export type SharedRobotSummary = ReturnType<typeof robotSummary>;
 function robotSummary({ directory: _directory, archive: _archive, ...robot }: SharedRobot) {
-  return robot;
+  return { ...robot, fileId: robot.id };
 }
 
 export type RobotImportJobSummary = ReturnType<typeof jobSummary>;
@@ -101,7 +105,7 @@ function jobSummary({
   requestId: _requestId,
   ...job
 }: RobotImportJob) {
-  return job;
+  return { ...job, jobId: job.id };
 }
 
 async function writeUpload(body: ReadableStream<Uint8Array>, file: string): Promise<number> {
@@ -159,7 +163,7 @@ export async function shareRobot(
       throw new Error('Share a robot ZIP file (USD or MJCF robot).');
     }
     if (robotSessions.get(editorToken) !== session) {
-      throw new Error('MCP connection expired. Disable and enable MCP again.');
+      throw new Error('MCP connection expired. Turn MCP on again.');
     }
     const robot: SharedRobot = {
       id,
@@ -220,14 +224,35 @@ async function runImport(
     throw new Error('This ZIP holds several robots. Share a ZIP with one robot.');
   }
   if (!selection.files.length) throw new Error('The ZIP has no robot files.');
+  const candidates = selection.files
+    .map(({ path: entryPath }) => entryPath)
+    .filter((entryPath) => ROBOT_FILE.test(entryPath));
+  const entry = input.entry;
+  if (
+    entry &&
+    !selection.files.some(
+      ({ path: entryPath }) => entryPath === entry || entryPath.endsWith(`/${entry}`),
+    )
+  ) {
+    throw new Error(
+      `entry '${input.entry}' is not in the ZIP; robot files in it: ${candidates.join(', ') || 'none'}.`,
+    );
+  }
   job.stage = 'Converting and saving the robot';
-  return importRobot({
+  const result = await importRobot({
     projectId,
     entries: selection.files.map(({ path: entryPath, file }) => ({ path: entryPath, file })),
     name: input.name,
     entry: input.entry,
     signal: job.controller.signal,
   });
+  if (!input.entry && candidates.length > 1) {
+    result.warnings = [
+      ...result.warnings,
+      `The ZIP holds several robot files (${candidates.join(', ')}); pass entry to import a different one.`,
+    ];
+  }
+  return result;
 }
 
 /**
@@ -255,13 +280,11 @@ export function startRobotImport(
       'The editor has no project open. Open the scene from a project and reconnect MCP.',
     );
   }
-  if ([...session.jobs.values()].some((job) => job.status === 'running')) {
-    throw new Error('A robot is already being imported. Wait for that job to finish.');
-  }
   if (session.jobs.size >= MAX_JOBS) {
     const finished = [...session.jobs.values()].find((job) => job.status !== 'running');
     if (finished) session.jobs.delete(finished.id);
   }
+  const waiting = [...session.jobs.values()].some((job) => job.status === 'running');
   const job: RobotImportJob = {
     id: randomUUID(),
     fingerprint,
@@ -269,7 +292,7 @@ export function startRobotImport(
     fileId: robot.id,
     fileName: robot.name,
     status: 'running',
-    stage: 'Starting',
+    stage: waiting ? 'Waiting for the previous import' : 'Starting',
     robot: null,
     summary: null,
     warnings: [],
@@ -279,7 +302,15 @@ export function startRobotImport(
     controller: new AbortController(),
   };
   session.jobs.set(job.id, job);
-  runImport(job, robot, projectId, input).then(
+  const run = session.queue.then(() => {
+    if (job.controller.signal.aborted) throw new Error('cancelled');
+    return runImport(job, robot, projectId, input);
+  });
+  session.queue = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  run.then(
     (result) => {
       job.robot = result.robot;
       job.summary = result.summary;

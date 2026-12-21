@@ -37,7 +37,7 @@ class Session(Protocol):
     @property
     def initial_states(self) -> tuple[InitialStateInfo, ...]: ...
     def select_initial_state(self, state_id: str) -> StateSnapshot: ...
-    def start_recording(self) -> str: ...
+    def start_recording(self, task: str | None = None) -> str: ...
     def stop_recording(self, *, save: bool = True) -> Mapping[str, object] | None: ...
     def save_recording(self) -> Mapping[str, object]: ...
     def discard_recording(self) -> None: ...
@@ -76,6 +76,7 @@ class Request:
     operation: Operation
     state_id: str = ""
     save: bool = True
+    task: str = ""
 
 
 @dataclass(frozen=True)
@@ -166,14 +167,16 @@ class Controller:
         self.state_at = now + (time.monotonic() - started)
         self.error = ""
 
-    def request(self, operation: Operation, now: float, *, state_id: str = "", save: bool = True) -> str:
+    def request(
+        self, operation: Operation, now: float, *, state_id: str = "", save: bool = True, task: str = ""
+    ) -> str:
         if self.terminal:
             raise ValueError("The connection is faulted; restart the bridge to reconnect.")
-        message = self._request(operation, now, state_id=state_id, save=save)
+        message = self._request(operation, now, state_id=state_id, save=save, task=task)
         self.last_message = message
         return message
 
-    def _request(self, operation: Operation, now: float, *, state_id: str, save: bool) -> str:
+    def _request(self, operation: Operation, now: float, *, state_id: str, save: bool, task: str) -> str:
         if operation == "pause":
             self._stop_stepping()
             return "Simulation stepping paused; send fresh positions before resuming."
@@ -196,7 +199,9 @@ class Controller:
         if operation == "start_recording":
             if self.recording_pending:
                 raise ValueError("Save or discard the stopped recording first.")
-            self.last_episode_id = self.client.start_recording()
+            if not task.strip():
+                raise ValueError("A task prompt is required to start a recording.")
+            self.last_episode_id = self.client.start_recording(task)
             return f"Recording episode '{self.last_episode_id}' started."
         if operation == "stop_recording":
             return self._stop_recording(now, save)
@@ -473,6 +478,7 @@ class BridgeWorker:
                     try:
                         message = controller.request(
                             request.operation, time.monotonic(), state_id=request.state_id, save=request.save,
+                            task=request.task,
                         )
                         result = Result(request.request_id, True, message, controller.last_episode_id)
                     except (ValueError, TeleoperationCommandError, TeleoperationStateError) as error:

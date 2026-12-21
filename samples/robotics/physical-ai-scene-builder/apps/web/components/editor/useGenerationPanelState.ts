@@ -8,9 +8,10 @@ import {
   type TeleoperationProfileV1,
   type TeleoperationRobotRandomizationV1,
   type TeleoperationSourceRandomizationV1,
+  type TeleoperationStateCheckResultV1,
   type TeleoperationStateSnapshotV1,
 } from '@mujoco-studio/types';
-import { useNotice } from '@mujoco-studio/ui';
+import { useNotice, useToast, type ToastTone } from '@mujoco-studio/ui';
 import { useEffect, useEffectEvent, useMemo, useRef, useState } from 'react';
 
 import {
@@ -38,7 +39,9 @@ import {
   readBackdropRenderProgress,
 } from '@/lib/teleoperation/backdropRender';
 import { backdropNotReady } from '@/lib/editor/backdropProfile';
+import { batchCommand, batchJobFileName, buildBatchJob } from '@/lib/teleoperation/batchJob';
 import { isSessionBusyError } from '@/lib/teleoperation/sessionBusy';
+import type { SkippedStateDeletion } from '@/lib/teleoperation/stateDeletion';
 import { generationSessionProfile, teleoperationProfilesMatch } from '@/lib/teleoperation/profile';
 import { useTeleoperationRuntime } from '../teleoperation/TeleoperationRuntimeProvider';
 import {
@@ -51,6 +54,7 @@ import {
   responseFilename,
   sourceBodiesFromXml,
   statusTone,
+  tiltRangeError,
   useInputConventionPreference,
   type RangeFields,
 } from './generationPanelUtils';
@@ -66,11 +70,11 @@ export interface UseGenerationPanelStateArgs {
 }
 
 /**
- * A batch (started from `generate_dataset.py --workers` or the REST API) occupies the Generate
- * worker and its collection while running or cancelling.
+ * The batch an SDK client last reported (`generate_dataset.py --workers`). It records on the
+ * client's computer, so it never blocks the controls here; Generate only shows its progress.
  */
-function isBatchActive(batch: { status: string } | null | undefined): boolean {
-  return batch?.status === 'running' || batch?.status === 'cancelling';
+function reportedBatch<T extends { status: string }>(batch: T | null | undefined): T | null {
+  return batch && batch.status !== 'idle' ? batch : null;
 }
 
 /**
@@ -90,10 +94,14 @@ export function useGenerationPanelState({
   const { getSimulation } = usePhysics();
   const {
     appendState,
+    cancelStateCheck,
+    checkStates,
     deleteState,
+    deleteStates,
     error: runtimeError,
     lastMessageAt,
     prepareSession,
+    retryRecording,
     selectState,
     session,
     snapshot,
@@ -103,17 +111,27 @@ export function useGenerationPanelState({
     streaming,
   } = useTeleoperationRuntime();
   const showNotice = useNotice();
+  const showToast = useToast();
+  const announce = (message: string, tone: ToastTone = 'success') => showToast({ tone, message });
+  const reportKeptScenes = (skipped: readonly SkippedStateDeletion[]) => {
+    if (skipped.length === 0) return;
+    showNotice({
+      tone: 'warning',
+      title: 'Some generated scenes were kept',
+      message: `${skipped.length} generated scene${skipped.length === 1 ? ' was' : 's were'} not deleted.`,
+      details: skipped.map((item) => `${item.label}: ${item.reason}`),
+      detailsLabel: 'Kept scenes',
+    });
+  };
   const [busy, setBusy] = useState(false);
   const [sceneCount, setSceneCount] = useState(1);
   const [generationProgress, setGenerationProgress] = useState<string | null>(null);
   const stopGenerationRef = useRef(false);
   const [startingWorker, setStartingWorker] = useState(false);
-  // Success messages sit next to the controls that produced them (the accordion shows one section
-  // at a time). Failures of user actions open a notice dialog. Background session preparation
-  // reports inline instead, and a failure is remembered for the inputs that caused it so the
-  // effect does not retry (and flicker) forever; the user retries explicitly, or by changing the
-  // scene, control units, or randomized object.
-  const [generationMessage, setGenerationMessage] = useState<string | null>(null);
+  // Outcomes of user actions appear as a toast (success, partial) or a notice dialog (failure).
+  // Background session preparation reports through a dialog too, and a failure is remembered for
+  // the inputs that caused it so the effect does not retry (and flicker) forever; the user retries
+  // explicitly, or by changing the scene, control units, or randomized object.
   const [preparationFailure, setPreparationFailure] = useState<{
     key: string;
     message: string;
@@ -122,19 +140,45 @@ export function useGenerationPanelState({
   } | null>(null);
   // Set by "End it and start here": the next preparation may end a session that is in use.
   const replaceBusyRef = useRef(false);
-  const [streamingMessage, setStreamingMessage] = useState<string | null>(null);
   const [deleteStateDialogOpen, setDeleteStateDialogOpen] = useState(false);
   const [deleteStateTarget, setDeleteStateTarget] = useState<Pick<
     TeleoperationStateSnapshotV1,
     'stateId' | 'label'
   > | null>(null);
+  const [bulkSelecting, setBulkSelecting] = useState(false);
+  const [selectedStateIds, setSelectedStateIds] = useState<string[]>([]);
+  const [bulkDeleteTarget, setBulkDeleteTarget] = useState<'selected' | 'all' | null>(null);
+  // Latest Check scenes result per state, for the session that produced it.
+  const [stateCheckRun, setStateCheckRun] = useState<{
+    sessionId: string;
+    results: Record<string, TeleoperationStateCheckResultV1>;
+  } | null>(null);
+  const [checkingScenes, setCheckingScenes] = useState(false);
+  const [checkProgress, setCheckProgress] = useState<{ checked: number; total: number } | null>(
+    null,
+  );
+  const [stoppingCheck, setStoppingCheck] = useState(false);
+  const [batchEpisodesPerState, setBatchEpisodesPerState] = useState(5);
+  const [batchWorkers, setBatchWorkers] = useState(4);
+  const [batchCommandCopied, setBatchCommandCopied] = useState(false);
   const sceneKey = String(sceneId ?? 'new');
   // Randomization settings are kept per scene, so leaving Generate or editing the scene keeps them.
   const [settings, updateSettings] = useGenerationSettings(sceneKey);
-  const { xRange, yRange, yawRange, robotRange, modelPreset, customModelRulesText } = settings;
+  const {
+    xRange,
+    yRange,
+    yawRange,
+    rollRange,
+    pitchRange,
+    robotRange,
+    modelPreset,
+    customModelRulesText,
+  } = settings;
   const setXRange = (value: RangeFields) => updateSettings({ xRange: value });
   const setYRange = (value: RangeFields) => updateSettings({ yRange: value });
   const setYawRange = (value: RangeFields) => updateSettings({ yawRange: value });
+  const setRollRange = (value: RangeFields) => updateSettings({ rollRange: value });
+  const setPitchRange = (value: RangeFields) => updateSettings({ pitchRange: value });
   const setRobotRange = (value: RangeFields) => updateSettings({ robotRange: value });
   const setModelPreset = (value: ModelRandomizationPreset) =>
     updateSettings({ modelPreset: value });
@@ -194,20 +238,18 @@ export function useGenerationPanelState({
     setExtraObjects(extraObjects.filter((object) => object.body !== body));
   const preparationKey = `${sceneId ?? ''}|${inputConvention}|${activeSourceBody ?? ''}|${sceneXml}`;
   const currentFailure = preparationFailure?.key === preparationKey ? preparationFailure : null;
-  const generationError = currentFailure && !currentFailure.busy ? currentFailure.message : null;
-  const busySessionWarning = currentFailure?.busy ? currentFailure.message : null;
   const sceneStates = session?.states ?? [];
   const generatedStateCount = sceneStates.filter((state) => state.index > 0).length;
   const generatedCountHint = sceneCountHint(generatedStateCount);
   const activeState = session?.states.find((state) => state.stateId === session.activeStateId);
   const isRecording =
     session?.recording === 'recording' || snapshot?.header.recording === 'recording';
-  // While a batch runs the worker rejects interactive commands, and stopping the stream would
-  // restore the selected state underneath the pool, so interactive controls are disabled.
-  const batchActive = isBatchActive(session?.batch);
+  const clientBatch = reportedBatch(session?.batch);
   const xError = rangeError('X', xRange);
   const yError = rangeError('Y', yRange);
   const yawError = rangeError('Yaw', yawRange);
+  const rollError = tiltRangeError('Roll', rollRange);
+  const pitchError = tiltRangeError('Pitch', pitchRange);
   const robotError = rangeError('Robot joints', robotRange);
   const extraObjectError =
     extraObjects
@@ -216,6 +258,8 @@ export function useGenerationPanelState({
         rangeError(`${object.body} X`, object.xRange),
         rangeError(`${object.body} Y`, object.yRange),
         rangeError(`${object.body} yaw`, object.yawRange),
+        object.rollRange ? tiltRangeError(`${object.body} roll`, object.rollRange) : null,
+        object.pitchRange ? tiltRangeError(`${object.body} pitch`, object.pitchRange) : null,
       ])
       .find((error) => error !== null) ?? null;
   // The profile is derived from the scene during render. A scene the chosen control units cannot
@@ -250,7 +294,14 @@ export function useGenerationPanelState({
       ? `Model randomization rules: ${customModelRules.error}`
       : null;
   const randomizationError =
-    xError ?? yError ?? yawError ?? robotError ?? extraObjectError ?? modelRulesError;
+    xError ??
+    yError ??
+    yawError ??
+    rollError ??
+    pitchError ??
+    robotError ??
+    extraObjectError ??
+    modelRulesError;
   const sessionMatchesTemplate = Boolean(
     session &&
     sceneId &&
@@ -275,7 +326,6 @@ export function useGenerationPanelState({
     sceneId &&
     !documentDirty &&
     !isRecording &&
-    !batchActive &&
     !busy &&
     activeSourceBody &&
     template &&
@@ -287,15 +337,22 @@ export function useGenerationPanelState({
     sceneId &&
     !documentDirty &&
     !busy &&
-    !batchActive &&
     session &&
     sessionMatchesTemplate &&
     !streaming &&
     template,
   );
-  const canStopStreaming = Boolean(session && !busy && !batchActive && streaming);
+  const canStopStreaming = Boolean(session && !busy && streaming);
   const canResetEnvironment = Boolean(
-    session && sessionMatchesTemplate && activeState && !isRecording && !batchActive && !busy,
+    session && sessionMatchesTemplate && activeState && !isRecording && !busy,
+  );
+  // Retry works mid-recording: it discards the attempt and resets, keeping saved episodes.
+  const canRetryEpisode = Boolean(
+    session &&
+    sessionMatchesTemplate &&
+    activeState &&
+    (isRecording || session.pendingRecording) &&
+    !busy,
   );
   const canDownloadControlExamples = Boolean(session && sessionMatchesTemplate && !isRecording);
   const controlExamplesUrl = session
@@ -374,7 +431,6 @@ export function useGenerationPanelState({
       sessionMatchesTemplate ||
       currentFailure ||
       isRecording ||
-      batchActive ||
       (!session && sessionStartSceneRef.current === sceneId) ||
       // A scanned room still loading: prepare once it has (runtimeFiles changes), not fail now.
       backdropNotReady(sceneTargets.backdrop, runtimeFiles) !== null
@@ -392,7 +448,7 @@ export function useGenerationPanelState({
       await ensureSession();
       if (restartStreaming) {
         await startStream();
-        setStreamingMessage('Streaming restarted with the edited scene.');
+        announce('Streaming restarted with the edited scene.');
       }
     })()
       .then(() => setPreparationFailure(null))
@@ -417,11 +473,32 @@ export function useGenerationPanelState({
     setPreparationFailure(null);
   }
 
+  const reportPreparationFailure = useEffectEvent(
+    (failure: { message: string; busy?: boolean }) => {
+      showNotice({
+        tone: failure.busy ? 'warning' : 'error',
+        title: failure.busy ? 'Another session is in use' : 'Worker not prepared',
+        message: failure.message,
+        actions: [
+          failure.busy
+            ? { label: 'End it and start here', onClick: replaceBusySession }
+            : { label: 'Retry', onClick: retryPreparation },
+        ],
+      });
+    },
+  );
+  useEffect(() => {
+    if (currentFailure) reportPreparationFailure(currentFailure);
+  }, [currentFailure]);
+
+  useEffect(() => {
+    if (runtimeError) showToast({ tone: 'warning', message: runtimeError });
+  }, [runtimeError, showToast]);
+
   useEffect(() => {
     hydrateSession();
   }, [
     activeSourceBody,
-    batchActive,
     busy,
     documentDirty,
     isRecording,
@@ -441,7 +518,6 @@ export function useGenerationPanelState({
     if (!canGenerate) return;
     const count = clampSceneCount(sceneCount);
     setBusy(true);
-    setGenerationMessage(null);
     stopGenerationRef.current = false;
     let generated = 0;
     try {
@@ -460,19 +536,20 @@ export function useGenerationPanelState({
         );
         label = state.label;
       }
-      setGenerationMessage(
+      announce(
         count === 1
           ? `${label} generated and shown in the viewport.`
           : `${generated} scene${generated === 1 ? '' : 's'} generated${
               generated < count ? ' (stopped)' : ''
             }; ${label} is shown in the viewport.`,
+        generated < count ? 'info' : 'success',
       );
     } catch (reason) {
       if (isSessionBusyError(reason)) {
         setPreparationFailure({ key: preparationKey, message: reason.message, busy: true });
         return;
       }
-      if (generated > 0) setGenerationMessage(`${generated} of ${count} scenes generated.`);
+      if (generated > 0) announce(`${generated} of ${count} scenes generated.`, 'warning');
       showNotice(
         noticeFromError(
           'Scene not generated',
@@ -506,12 +583,11 @@ export function useGenerationPanelState({
     const target = deleteStateTarget;
     if (!target || busy) return;
     setBusy(true);
-    setGenerationMessage(null);
     try {
       await deleteState(target.stateId);
       setDeleteStateDialogOpen(false);
       setDeleteStateTarget(null);
-      setGenerationMessage('Generated scene deleted.');
+      announce('Generated scene deleted.');
     } catch (reason) {
       showNotice(
         noticeFromError(
@@ -525,20 +601,245 @@ export function useGenerationPanelState({
     }
   }
 
+  function toggleBulkSelection(): void {
+    setBulkSelecting((value) => !value);
+    setSelectedStateIds([]);
+  }
+
+  function toggleStateSelected(stateId: string): void {
+    setSelectedStateIds((ids) =>
+      ids.includes(stateId) ? ids.filter((id) => id !== stateId) : [...ids, stateId],
+    );
+  }
+
+  function selectAllGeneratedScenes(selected: boolean): void {
+    setSelectedStateIds(
+      selected ? sceneStates.filter((state) => state.index > 0).map((state) => state.stateId) : [],
+    );
+  }
+
+  function beginBulkDelete(target: 'selected' | 'all'): void {
+    setBulkDeleteTarget(target);
+  }
+
+  function cancelBulkDelete(): void {
+    if (busy) return;
+    setBulkDeleteTarget(null);
+  }
+
+  async function removeGeneratedScenes(): Promise<void> {
+    const target = bulkDeleteTarget;
+    if (!target || busy) return;
+    setBusy(true);
+    try {
+      const result = await deleteStates(target === 'all' ? 'all' : selectedStateIds);
+      setBulkDeleteTarget(null);
+      setSelectedStateIds([]);
+      setBulkSelecting(false);
+      const count = result.deleted.length;
+      announce(
+        `${count} generated scene${count === 1 ? '' : 's'} deleted` +
+          (result.skipped.length > 0 ? `; ${result.skipped.length} kept.` : '.'),
+        result.skipped.length > 0 ? 'warning' : 'success',
+      );
+      reportKeptScenes(result.skipped);
+    } catch (reason) {
+      showNotice(
+        noticeFromError(
+          'Generated scenes not deleted',
+          reason,
+          'The generated scenes could not be deleted.',
+        ),
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  // Check results for generated scenes that still exist, in list order.
+  const sceneChecks =
+    stateCheckRun && session && stateCheckRun.sessionId === session.sessionId
+      ? sceneStates
+          .filter((state) => state.index > 0 && stateCheckRun.results[state.stateId])
+          .map((state) => ({ ...stateCheckRun.results[state.stateId]!, label: state.label }))
+      : [];
+  const failingStateIds = sceneChecks
+    .filter((check) => !check.ok && check.level !== 'warning')
+    .map((check) => check.stateId);
+  // The check runs in the worker's own check process, so the scene stays usable meanwhile.
+  const canCheckScenes = Boolean(
+    session &&
+    sessionMatchesTemplate &&
+    generatedStateCount > 0 &&
+    !isRecording &&
+    !checkingScenes &&
+    !busy,
+  );
+
+  async function checkScenes(): Promise<void> {
+    if (!canCheckScenes || !session) return;
+    const sessionId = session.sessionId;
+    setCheckingScenes(true);
+    setCheckProgress(null);
+    const record = (results: readonly TeleoperationStateCheckResultV1[]) =>
+      setStateCheckRun({
+        sessionId,
+        results: Object.fromEntries(results.map((result) => [result.stateId, result])),
+      });
+    try {
+      const final = await checkStates('all', (status) => {
+        setCheckProgress({ checked: status.checked, total: status.total });
+        record(status.results);
+      });
+      record(final.results);
+      const results = final.results;
+      const failing = results.filter((result) => !result.ok && result.level !== 'warning').length;
+      if (final.status === 'failed') {
+        throw new Error(final.error ?? 'The scene check stopped unexpectedly.');
+      }
+      const checked = `${results.length} of ${final.total}`;
+      announce(
+        final.status === 'cancelled'
+          ? `Check stopped after ${checked} scenes; ${failing} failed.`
+          : failing === 0
+            ? `All ${results.length} generated scene${results.length === 1 ? '' : 's'} passed the check. A pass does not guarantee a successful attempt.`
+            : `${failing} of ${results.length} generated scenes failed the check.`,
+        final.status === 'cancelled' ? 'info' : failing === 0 ? 'success' : 'warning',
+      );
+    } catch (reason) {
+      showNotice(
+        noticeFromError(
+          'Scenes not checked',
+          reason,
+          'The generated scenes could not be checked.',
+          'The check supports the SO-101 pick-and-place task (an SO-101 arm, an object, and a body named container).',
+        ),
+      );
+    } finally {
+      setCheckingScenes(false);
+      setCheckProgress(null);
+      setStoppingCheck(false);
+    }
+  }
+
+  async function stopCheckingScenes(): Promise<void> {
+    if (!checkingScenes || stoppingCheck) return;
+    setStoppingCheck(true);
+    try {
+      await cancelStateCheck();
+    } catch (reason) {
+      setStoppingCheck(false);
+      showNotice(
+        noticeFromError('Check not stopped', reason, 'The scene check could not be stopped.'),
+      );
+    }
+  }
+
+  // Batch recording runs on the SDK client (`generate_dataset.py`); Generate only prepares the
+  // states and settings as a command or a job file. Selected scenes win over all scenes.
+  const selectedGeneratedStateIds = sceneStates
+    .filter((state) => state.index > 0 && selectedStateIds.includes(state.stateId))
+    .map((state) => state.stateId);
+  const batchJobScope: 'selected' | 'all' =
+    bulkSelecting && selectedGeneratedStateIds.length > 0 ? 'selected' : 'all';
+  const batchJob =
+    session && sessionMatchesTemplate && sceneId !== undefined && generatedStateCount > 0
+      ? buildBatchJob({
+          sceneId,
+          sceneName,
+          collectionId: session.collectionId,
+          stateIds: batchJobScope === 'selected' ? selectedGeneratedStateIds : 'all',
+          episodesPerState: batchEpisodesPerState,
+          workers: batchWorkers,
+        })
+      : null;
+  const batchJobCommand = batchJob ? batchCommand(batchJob) : null;
+
+  async function copyBatchCommand(): Promise<void> {
+    if (!batchJobCommand) return;
+    try {
+      await navigator.clipboard.writeText(batchJobCommand.command);
+      setBatchCommandCopied(true);
+      window.setTimeout(() => setBatchCommandCopied(false), 2_000);
+    } catch (reason) {
+      showNotice(noticeFromError('Command not copied', reason, 'Copy the command manually.'));
+    }
+  }
+
+  function downloadBatchJob(): void {
+    if (!batchJob) return;
+    const url = URL.createObjectURL(
+      new Blob([`${JSON.stringify(batchJob, null, 2)}\n`], { type: 'application/json' }),
+    );
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = batchJobFileName(batchJob);
+    link.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 0);
+  }
+
+  function selectFailingScenes(): void {
+    setBulkSelecting(true);
+    setSelectedStateIds(failingStateIds);
+  }
+
+  /** Deletes the failing scenes and generates the same number with the current settings. */
+  async function replaceFailingScenes(): Promise<void> {
+    if (!canGenerate || checkingScenes || failingStateIds.length === 0) return;
+    setBusy(true);
+    stopGenerationRef.current = false;
+    let generated = 0;
+    let deleted: string[] = [];
+    try {
+      const result = await deleteStates(failingStateIds);
+      deleted = result.deleted;
+      reportKeptScenes(result.skipped);
+      setStateCheckRun((run) =>
+        run
+          ? {
+              ...run,
+              results: Object.fromEntries(
+                Object.entries(run.results).filter(([stateId]) => !deleted.includes(stateId)),
+              ),
+            }
+          : run,
+      );
+      const sourceRandomization = randomization();
+      for (; generated < deleted.length && !stopGenerationRef.current; generated++) {
+        setGenerationProgress(`${generated + 1}/${deleted.length}`);
+        const seed = Number.parseInt(randomUuid().slice(0, 8), 16);
+        await appendState(seed, sourceRandomization, modelRules(), robotRandomization());
+      }
+      announce(
+        `${deleted.length} failing scene${deleted.length === 1 ? '' : 's'} deleted, ${generated} regenerated` +
+          (result.skipped.length > 0 ? `; ${result.skipped.length} kept` : '') +
+          '. Check scenes again to test the new ones.',
+      );
+    } catch (reason) {
+      if (deleted.length > 0) {
+        announce(`${deleted.length} deleted, ${generated} regenerated.`, 'warning');
+      }
+      showNotice(
+        noticeFromError(
+          'Failing scenes not replaced',
+          reason,
+          'The failing scenes could not be replaced.',
+        ),
+      );
+    } finally {
+      setGenerationProgress(null);
+      setBusy(false);
+    }
+  }
+
   async function runGenerationAction(
     action: () => Promise<unknown>,
-    outcome: {
-      success: string;
-      failureTitle: string;
-      setMessage: (message: string | null) => void;
-    },
+    outcome: { success: string; failureTitle: string },
   ): Promise<void> {
     setBusy(true);
-    setGenerationMessage(null);
-    setStreamingMessage(null);
     try {
       await action();
-      outcome.setMessage(outcome.success);
+      announce(outcome.success);
     } catch (reason) {
       showNotice(noticeFromError(outcome.failureTitle, reason, 'The scene action failed.'));
     } finally {
@@ -550,7 +851,6 @@ export function useGenerationPanelState({
     await runGenerationAction(() => selectState(stateId), {
       success: 'Generated scene shown in the viewport.',
       failureTitle: 'Generated scene not shown',
-      setMessage: setGenerationMessage,
     });
   }
 
@@ -558,7 +858,15 @@ export function useGenerationPanelState({
     await runGenerationAction(() => selectState(activeState?.stateId ?? ''), {
       success: 'Environment reset to its initial state.',
       failureTitle: 'Environment not reset',
-      setMessage: setStreamingMessage,
+    });
+  }
+
+  async function retryEpisode(): Promise<void> {
+    if (!canRetryEpisode) return;
+    await runGenerationAction(retryRecording, {
+      success:
+        'Attempt discarded; the robot and objects are back at the start. Saved episodes are kept.',
+      failureTitle: 'Episode not retried',
     });
   }
 
@@ -566,14 +874,12 @@ export function useGenerationPanelState({
     await runGenerationAction(streaming ? stopStream : startStream, {
       success: streaming ? 'Streaming stopped.' : 'Streaming started.',
       failureTitle: streaming ? 'Streaming not stopped' : 'Streaming not started',
-      setMessage: setStreamingMessage,
     });
   }
 
   async function downloadControlExamples(): Promise<void> {
     if (!canDownloadControlExamples || !controlExamplesUrl || busy) return;
     setBusy(true);
-    setStreamingMessage(null);
     const controller = new AbortController();
     const timeout = window.setTimeout(() => controller.abort(), 2 * 60 * 1_000);
     try {
@@ -604,7 +910,7 @@ export function useGenerationPanelState({
       anchor.click();
       anchor.remove();
       window.setTimeout(() => URL.revokeObjectURL(objectUrl), 0);
-      setStreamingMessage('Control examples downloaded.');
+      announce('Control examples downloaded.');
     } catch (reason) {
       showNotice(
         noticeFromError(
@@ -696,6 +1002,12 @@ export function useGenerationPanelState({
     setCustomModelRulesText,
     modelRulesError,
     setYawRange,
+    rollRange,
+    setRollRange,
+    rollError,
+    pitchRange,
+    setPitchRange,
+    pitchError,
     xError,
     yError,
     yawError,
@@ -707,13 +1019,7 @@ export function useGenerationPanelState({
     canDownloadControlExamples,
     busy,
     startingWorker,
-    generationMessage,
-    generationError,
-    retryPreparation,
-    busySessionWarning,
-    replaceBusySession,
     templateError,
-    streamingMessage,
     deleteStateDialogOpen,
     deleteStateTarget,
     beginDeleteState,
@@ -725,8 +1031,30 @@ export function useGenerationPanelState({
     generatedCountHint,
     stopGeneratingScenes,
     removeGeneratedScene,
+    bulkSelecting,
+    selectedStateIds,
+    bulkDeleteTarget,
+    generatedStateCount,
+    toggleBulkSelection,
+    toggleStateSelected,
+    selectAllGeneratedScenes,
+    beginBulkDelete,
+    cancelBulkDelete,
+    removeGeneratedScenes,
+    sceneChecks,
+    failingStateIds,
+    canCheckScenes,
+    checkingScenes,
+    checkProgress,
+    checkScenes,
+    stoppingCheck,
+    stopCheckingScenes,
+    selectFailingScenes,
+    replaceFailingScenes,
     selectGeneratedScene,
     resetEnvironment,
+    canRetryEpisode,
+    retryEpisode,
     toggleStreaming,
     downloadControlExamples,
     sceneSummary,
@@ -734,6 +1062,16 @@ export function useGenerationPanelState({
     captureStatusTone,
     captureSummary,
     episodeSummary,
-    batchActive,
+    clientBatch,
+    batchJob,
+    batchJobCommand,
+    batchJobScope,
+    batchEpisodesPerState,
+    setBatchEpisodesPerState,
+    batchWorkers,
+    setBatchWorkers,
+    batchCommandCopied,
+    copyBatchCommand,
+    downloadBatchJob,
   };
 }

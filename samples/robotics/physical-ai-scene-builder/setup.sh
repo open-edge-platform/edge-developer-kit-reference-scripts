@@ -496,6 +496,15 @@ build_app() {
 build_gpu_postprocess() {
   local build_dir="$CUMESH_PROJECT/build"
 
+  export CXX=/opt/intel/oneapi/compiler/2026.2/bin/icpx
+  export CXXFLAGS="--gcc-install-dir=/usr/lib/gcc/x86_64-linux-gnu/15"
+
+  # Cleanup build folder if existed
+  if [[ -d "$build_dir" ]]; then
+    step "Cleaning up existing build folder at $build_dir..."
+    rm -rf "$build_dir"
+  fi
+
   step 'Building the SYCL GPU postprocess backend...'
   if ! { cmake -S "$CUMESH_PROJECT/sycl" -B "$build_dir" -DCMAKE_CXX_COMPILER=icpx -DCMAKE_BUILD_TYPE=Release >/dev/null \
     && cmake --build "$build_dir" --target cumesh_sycl --parallel; }; then

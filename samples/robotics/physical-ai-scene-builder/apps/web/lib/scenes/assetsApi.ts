@@ -143,11 +143,6 @@ async function fetchWithTimeout(
   }
 }
 
-function meshFilenameKey(value: string | null | undefined): string {
-  const filename = value?.replaceAll('\\', '/').split('/').at(-1)?.toLowerCase() ?? '';
-  return filename.replace(/-\d+(?=\.[^.]+$)/, '');
-}
-
 export function queryAssets({
   page,
   kind,
@@ -164,13 +159,6 @@ export function queryAssets({
   if (kind === 'material') return queryMaterials({ page, search });
 
   const robotMeshIds = robotMeshes.map((mesh) => mesh.id);
-  const robotMeshFilenameKeys = new Set(
-    robotMeshes.flatMap((mesh) =>
-      [mesh.filename, mesh.sourceFilename]
-        .filter((filename): filename is string => Boolean(filename))
-        .map(meshFilenameKey),
-    ),
-  );
 
   const parameters = new URLSearchParams({
     page: String(page),
@@ -197,9 +185,7 @@ export function queryAssets({
     const result = (await response.json()) as AssetPage;
     return {
       ...result,
-      docs: result.docs
-        .map(normalizeAsset)
-        .filter((asset) => !robotMeshFilenameKeys.has(meshFilenameKey(asset.filename))),
+      docs: result.docs.map(normalizeAsset),
     };
   });
 }

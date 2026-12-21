@@ -53,7 +53,7 @@ onEditorDisconnect((editorToken) => {
 
 function sessionFor(editorToken: string): ImageSession {
   if (!isEditorConnected(editorToken)) {
-    throw new Error('MCP connection expired. Disable and enable MCP again.');
+    throw new Error('MCP connection expired. Turn MCP on again.');
   }
   let session = imageSessions.get(editorToken);
   if (!session) {

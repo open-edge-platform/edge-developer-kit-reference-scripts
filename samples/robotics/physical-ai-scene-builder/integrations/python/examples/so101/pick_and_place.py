@@ -10,10 +10,12 @@ Before running:
 
 From the extracted control examples:
 
-    uv run --locked --extra teleoperation python so101/pick_and_place.py --connection-file connection.json
+    uv run --locked --extra teleoperation python so101/pick_and_place.py --connection-file connection.json \\
+        --task-prompt "Put the yellow block into the box"
 
 The attempt starts from the scene state selected in Generate and is recorded as one episode when
-it succeeds. Use ``so101/generate_dataset.py`` to record many episodes.
+it succeeds; ``--task-prompt`` is the instruction saved with it. Use ``so101/generate_dataset.py``
+to record many episodes.
 """
 
 from __future__ import annotations
@@ -50,6 +52,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--source-body", help="Object to pick (default: the object randomized in Generate).")
     parser.add_argument("--container-body", default="container", help="Body to place it in (default: container).")
     parser.add_argument("--no-record", action="store_true", help="Run the motion without recording an episode.")
+    parser.add_argument(
+        "--task-prompt",
+        help='Required unless --no-record or --check: the instruction saved with the episode, e.g. "Put '
+        'the yellow block into the box".',
+    )
     parser.add_argument("--check", action="store_true", help="Check the scene and exit without moving the robot.")
     parser.add_argument(
         "--no-return-to-start",
@@ -62,10 +69,13 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     arguments = build_parser().parse_args(argv)
+    if not (arguments.no_record or arguments.check) and not (arguments.task_prompt or "").strip():
+        raise SystemExit('--task-prompt is required, e.g. --task-prompt "Put the yellow block into the box".')
     report = Reporter(verbose=arguments.verbose)
     tuning = PickPlaceTuning(return_to_start=not arguments.no_return_to_start)
     mujoco = require_mujoco()
     client = connect(arguments, default_scene_bundle=Path(__file__).resolve().parent.parent / "scene.mujoco-scene")
+    client.task_prompt = arguments.task_prompt
     try:
         task = PickPlaceTask.for_session(
             client, source_body=arguments.source_body, container_body=arguments.container_body

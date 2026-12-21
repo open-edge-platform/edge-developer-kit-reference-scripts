@@ -16,6 +16,27 @@ export interface HomePoseJoint {
   limited: boolean;
 }
 
+/**
+ * How recorded joints map onto scene joints when their names differ, for example a bimanual
+ * recording (`left_joint1.pos`) onto namespaced robot copies (`robot_2_3__joint1`).
+ */
+export interface JointMapping {
+  /** Recorded name prefix to scene name prefix, such as `{ "left_": "robot_2_3__" }`. */
+  prefixes?: Record<string, string>;
+  /** Recorded name (with or without `.pos`) to the exact scene joint name. */
+  joints?: Record<string, string>;
+  /** Per recorded name: `value * scale + offset`, applied before the unit conversion. */
+  transforms?: Record<string, { scale?: number; offset?: number }>;
+}
+
+export interface RecordedJoint {
+  /** The recorded name as given. */
+  key: string;
+  joint: HomePoseJoint;
+  /** Recorded value to scene units (radians or meters), unclamped. */
+  toScene: (value: number) => number;
+}
+
 function isGripper(name: string) {
   const lower = name.toLowerCase();
   return lower === 'gripper' || lower.endsWith('__gripper');
@@ -54,20 +75,89 @@ function toSceneUnits(joint: HomePoseJoint, value: number, unit: HomePoseUnit): 
   return value;
 }
 
+/** Finds the scene joint for a recorded name, through the mapping first, then by name. */
+function mappedJoint(
+  joints: readonly HomePoseJoint[],
+  key: string,
+  mapping: JointMapping | undefined,
+): HomePoseJoint {
+  const bare = key.replace(/\.pos$/, '');
+  const explicit = mapping?.joints?.[key] ?? mapping?.joints?.[bare];
+  if (explicit) {
+    const joint = joints.find((candidate) => candidate.name === explicit);
+    if (!joint) throw new Error(`Mapped joint '${explicit}' (for '${key}') is not in the scene.`);
+    return joint;
+  }
+  const prefixes = mapping?.prefixes ?? {};
+  const prefix = Object.keys(prefixes)
+    .filter((candidate) => bare.startsWith(candidate))
+    .sort((a, b) => b.length - a.length)[0];
+  if (prefix !== undefined) {
+    return matchJoint(joints, prefixes[prefix] + bare.slice(prefix.length));
+  }
+  return matchJoint(joints, bare);
+}
+
+/**
+ * Resolves recorded joint names to scene joints and their unit conversion. With `skipUnmatched`,
+ * names with no scene joint are returned in `unmatched` instead of failing.
+ */
+export function resolveRecordedJoints(
+  joints: readonly HomePoseJoint[],
+  keys: readonly string[],
+  unit: HomePoseUnit,
+  mapping?: JointMapping,
+  skipUnmatched = false,
+): { resolved: RecordedJoint[]; unmatched: string[] } {
+  const resolved: RecordedJoint[] = [];
+  const unmatched: string[] = [];
+  const used = new Set<string>();
+  for (const key of keys) {
+    let joint: HomePoseJoint;
+    try {
+      joint = mappedJoint(joints, key, mapping);
+    } catch (error) {
+      if (!skipUnmatched) throw error;
+      unmatched.push(key);
+      continue;
+    }
+    if (used.has(joint.name)) throw new Error(`Joint '${joint.name}' is given twice.`);
+    used.add(joint.name);
+    const bare = key.replace(/\.pos$/, '');
+    const transform = mapping?.transforms?.[key] ?? mapping?.transforms?.[bare];
+    const scale = transform?.scale ?? 1;
+    const offset = transform?.offset ?? 0;
+    resolved.push({
+      key,
+      joint,
+      toScene: (value) => toSceneUnits(joint, value * scale + offset, unit),
+    });
+  }
+  return { resolved, unmatched };
+}
+
 /** Converts recorded joint values to scene joint positions (radians or meters), by scene joint name. */
 export function homePoseFromRecording(
   joints: readonly HomePoseJoint[],
   values: Readonly<Record<string, number>>,
   unit: HomePoseUnit,
+  mapping?: JointMapping,
 ): Record<string, number> {
   const entries = Object.entries(values);
   if (!entries.length) throw new Error('Give at least one joint position.');
-  const positions: Record<string, number> = {};
   for (const [key, value] of entries) {
     if (!Number.isFinite(value)) throw new Error(`'${key}' must be a finite number.`);
-    const joint = matchJoint(joints, key);
-    if (joint.name in positions) throw new Error(`Joint '${joint.name}' is given twice.`);
-    let position = toSceneUnits(joint, value, unit);
+  }
+  const { resolved } = resolveRecordedJoints(
+    joints,
+    entries.map(([key]) => key),
+    unit,
+    mapping,
+  );
+  const positions: Record<string, number> = {};
+  for (const [index, { key, joint, toScene }] of resolved.entries()) {
+    const value = entries[index][1];
+    let position = toScene(value);
     const [lower, upper] = joint.range;
     if (joint.limited) {
       // Readings at a hard stop round a hair past it.

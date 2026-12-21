@@ -3,70 +3,94 @@
 
 'use client';
 
-import { Button, cn, copyText, Dialog } from '@mujoco-studio/ui';
+import { Button, cn } from '@mujoco-studio/ui';
 import { useQueryClient } from '@tanstack/react-query';
-import { Check, Copy, FolderUp, ImagePlus, Settings2, X } from 'lucide-react';
+import { FolderUp, ImagePlus, X } from 'lucide-react';
 import { useEffect, useEffectEvent, useRef, useState } from 'react';
-import { ToggleSwitch } from './ToggleSwitch';
+import { ReplicationSection } from './ReplicationSection';
 
+import { McpAppControl, type McpStatus } from '@/components/mcp/McpAppControl';
+import { tabIsActive, useMcpApp } from '@/components/mcp/McpAppProvider';
 import {
   commandSchema,
-  DEFAULT_EXPOSED_TOOLS,
-  exposedToolsSchema,
-  MCP_TOOL_NAMES,
-  MCP_TOOL_SUMMARIES,
-  REQUIRED_MCP_TOOLS,
+  MAX_SHARED_DATASETS,
   type CommandResult,
   type EditorCommand,
-  type McpToolName,
+  type EditorScene,
   type PendingCommand,
+  type ReplicationGate,
 } from '@/lib/mcp/contracts';
 import type { ImageJobSummary, SharedImageSummary } from '@/lib/mcp/imageJobs';
 import type { RobotImportJobSummary, SharedRobotSummary } from '@/lib/mcp/robotImports';
 import type { SharedDatasetSummary } from '@/lib/mcp/datasets';
+import type { ReplicationPlan } from '@/lib/mcp/replication';
 import { URL_CHARS } from '@/lib/http/urlChars';
 
-const EXPOSED_TOOLS_KEY = 'mcp-exposed-tools';
+/** Per tab (sessionStorage), so a reload resumes the editor connection but a copied tab does not. */
+const RESUME_KEY_PREFIX = 'mcp-editor-session:';
+/** After a failed connection, wait before trying again so a broken server is not hammered. */
+const RECONNECT_DELAY = 3_000;
 
-function readExposedTools(): McpToolName[] {
-  if (typeof window === 'undefined') return [...DEFAULT_EXPOSED_TOOLS];
+function readResumeToken(key: string): string | undefined {
   try {
-    const stored = exposedToolsSchema.safeParse(
-      JSON.parse(window.localStorage.getItem(EXPOSED_TOOLS_KEY) ?? 'null'),
-    );
-    return stored.success ? stored.data : [...DEFAULT_EXPOSED_TOOLS];
+    const value = window.sessionStorage.getItem(RESUME_KEY_PREFIX + key);
+    return value && /^[0-9a-f]{64}$/.test(value) ? value : undefined;
   } catch {
-    return [...DEFAULT_EXPOSED_TOOLS];
+    return undefined;
+  }
+}
+
+function writeResumeToken(key: string, editorToken: string | null) {
+  try {
+    if (editorToken) window.sessionStorage[RESUME_KEY_PREFIX + key] = editorToken;
+    else window.sessionStorage.removeItem(RESUME_KEY_PREFIX + key);
+  } catch {
+    // Without storage a reload simply connects the editor again.
   }
 }
 
 interface Connection {
   editorToken: string;
-  agentToken: string;
 }
 
+function formatBytes(bytes: number): string {
+  if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+}
+
+/**
+ * The scene editor's MCP connection. MCP is switched on and off for the whole app; while it is on,
+ * this editor connects by itself so agent scene tools run here.
+ */
 export function McpPanel({
   onCommand,
   projectId,
   unavailableReason,
+  resumeKey,
+  scene,
+  unsavedChanges = false,
 }: {
   onCommand: (command: EditorCommand, assertConnected: () => void) => Promise<unknown>;
   /** Where agent-imported robots are saved. */
   projectId?: number;
   unavailableReason?: string;
+  /** Identifies the scene, so a reloaded tab resumes MCP for the same scene only. */
+  resumeKey?: string;
+  /** The saved scene, so the server keeps its replication plan; null before the first save. */
+  scene?: EditorScene | null;
+  /** Agents that open another scene ask first while this editor has unsaved changes. */
+  unsavedChanges?: boolean;
 }) {
-  const [open, setOpen] = useState(false);
+  const app = useMcpApp();
+  const wantConnected = Boolean(app.settings?.enabled) && !unavailableReason;
+  const exposedTools = app.settings?.exposedTools ?? [];
   const [connection, setConnection] = useState<Connection | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [transition, setTransition] = useState('Connecting');
+  const [connecting, setConnecting] = useState(false);
+  const [retryBlocked, setRetryBlocked] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [activity, setActivity] = useState<string | null>(null);
-  const [exposedTools, setExposedTools] = useState(readExposedTools);
   const [commandBusy, setCommandBusy] = useState(false);
   const [commandError, setCommandError] = useState(false);
-  const [copied, setCopied] = useState<'token' | 'config' | null>(null);
-  const [copyError, setCopyError] = useState<string | null>(null);
-  const [baseUrl, setBaseUrl] = useState('');
   const [images, setImages] = useState<SharedImageSummary[]>([]);
   const [jobs, setJobs] = useState<ImageJobSummary[]>([]);
   const [datasets, setDatasets] = useState<SharedDatasetSummary[]>([]);
@@ -74,6 +98,16 @@ export function McpPanel({
   const [robots, setRobots] = useState<SharedRobotSummary[]>([]);
   const [robotJobs, setRobotJobs] = useState<RobotImportJobSummary[]>([]);
   const [robotSharing, setRobotSharing] = useState<string | null>(null);
+  const [replication, setReplication] = useState<ReplicationPlan | null>(null);
+  const sceneRef = useRef(scene ?? null);
+  useEffect(() => {
+    sceneRef.current = scene ?? null;
+  }, [scene]);
+  const { setUnsavedChanges } = app;
+  useEffect(() => {
+    setUnsavedChanges(unsavedChanges);
+    return () => setUnsavedChanges(false);
+  }, [setUnsavedChanges, unsavedChanges]);
   const queryClient = useQueryClient();
   const imageInputRef = useRef<HTMLInputElement>(null);
   const datasetInputRef = useRef<HTMLInputElement>(null);
@@ -81,35 +115,8 @@ export function McpPanel({
   const finishedJobsRef = useRef(new Set<string>());
   const finishedRobotJobsRef = useRef(new Set<string>());
   const connectionRef = useRef<Connection | null>(null);
+  const connectingRef = useRef(false);
   const revokeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  async function toggleTool(name: McpToolName) {
-    const next = exposedTools.includes(name)
-      ? exposedTools.filter((tool) => tool !== name)
-      : MCP_TOOL_NAMES.filter((tool) => tool === name || exposedTools.includes(tool));
-    setExposedTools(next);
-    try {
-      window.localStorage[EXPOSED_TOOLS_KEY] = JSON.stringify(next);
-    } catch {
-      // Storage is a convenience; the selection still applies to this connection.
-    }
-    const current = connectionRef.current;
-    if (!current) return;
-    try {
-      const response = await fetch('/api/mcp/editor', {
-        method: 'PATCH',
-        headers: {
-          Authorization: `Bearer ${current.editorToken}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ tools: next }),
-      });
-      if (!response.ok) throw new Error((await response.json()).error);
-      setError(null);
-    } catch (error) {
-      setError(error instanceof Error ? error.message : 'Could not update the agent tools.');
-    }
-  }
 
   async function shareImage(file: File) {
     const current = connectionRef.current;
@@ -168,7 +175,7 @@ export function McpPanel({
         method: 'POST',
         headers: {
           Authorization: `Bearer ${current.editorToken}`,
-          'Content-Type': 'application/zip',
+          'Content-Type': file.type || 'application/octet-stream',
           'X-Dataset-Name': encodeURIComponent(file.name),
         },
         body: file,
@@ -239,61 +246,133 @@ export function McpPanel({
     else setError('Could not remove the robot.');
   }
 
-  async function enable() {
-    setTransition('Connecting');
-    setBusy(true);
-    setError(null);
+  async function decideGate(
+    gate: ReplicationGate,
+    action: 'confirm' | 'reopen',
+    feedback?: string,
+  ) {
+    const current = connectionRef.current;
+    if (!current) return;
     try {
-      const response = await fetch('/api/mcp/editor', {
+      const response = await fetch('/api/mcp/editor/replication', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ tools: exposedTools, projectId: projectId ?? null }),
+        headers: {
+          Authorization: `Bearer ${current.editorToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ gate, action, feedback }),
       });
-      const body = await response.json();
-      if (!response.ok) throw new Error(body.error ?? 'Could not enable MCP.');
-      connectionRef.current = body;
-      setConnection(body);
-      setBaseUrl(window.location.origin);
-      setCommandError(false);
-      setActivity(null);
-      setOpen(true);
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error ?? 'Could not update the plan.');
+      setReplication(result.plan);
+      setError(null);
     } catch (error) {
-      setError(error instanceof Error ? error.message : 'Could not enable MCP.');
-    } finally {
-      setBusy(false);
+      setError(error instanceof Error ? error.message : 'Could not update the plan.');
     }
   }
 
-  async function disable() {
+  /** Sends the scene bundle the server asked for (export_scene_bundle) with this editor's token. */
+  async function uploadSceneBundle(uploadId: string, bundle: Blob) {
     const current = connectionRef.current;
-    connectionRef.current = null;
-    setConnection(null);
+    if (!current) throw new Error('MCP editor connection was stopped.');
+    const url = new URL('/api/mcp/editor/scene-bundle', window.location.origin);
+    url.searchParams.set('uploadId', uploadId);
+    let target = '';
+    for (const character of `${url.pathname}${url.search}`) {
+      let allowedCharacter = '';
+      for (const allowed of URL_CHARS) {
+        if (allowed === character) {
+          allowedCharacter = allowed;
+          break;
+        }
+      }
+      if (!allowedCharacter) throw new Error('Invalid scene upload id.');
+      target += allowedCharacter;
+    }
+    const response = await fetch(target, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${current.editorToken}`,
+        'Content-Type': 'application/zip',
+      },
+      body: bundle,
+    });
+    if (!response.ok) {
+      const body = await response.json().catch(() => ({}));
+      throw new Error(body.error ?? 'Could not send the scene to the server.');
+    }
+    return { bytes: bundle.size };
+  }
+
+  function clearShared() {
     setImages([]);
     setJobs([]);
     setDatasets([]);
     setRobots([]);
     setRobotJobs([]);
-    if (!current) return;
-    setTransition('Stopping');
-    setBusy(true);
+    setReplication(null);
+  }
+
+  /** A failed connection is dropped and retried after a delay while MCP stays on. */
+  function dropConnection(message: string | null) {
+    connectionRef.current = null;
+    setConnection(null);
+    setError(message);
+    if (!message) return;
+    setRetryBlocked(true);
+    setTimeout(() => setRetryBlocked(false), RECONNECT_DELAY);
+  }
+
+  const connect = useEffectEvent(async () => {
+    if (connectingRef.current) return;
+    connectingRef.current = true;
+    setConnecting(true);
+    try {
+      const resume = resumeKey ? readResumeToken(resumeKey) : undefined;
+      const response = await fetch('/api/mcp/editor', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ projectId: projectId ?? null, resume }),
+      });
+      const body = await response.json();
+      if (!response.ok) throw new Error(body.error ?? 'Could not connect the editor to MCP.');
+      const next: Connection = { editorToken: body.editorToken };
+      connectionRef.current = next;
+      setConnection(next);
+      if (resumeKey) writeResumeToken(resumeKey, next.editorToken);
+      setError(null);
+      setCommandError(false);
+      setActivity(body.resumed ? 'Reconnected the editor.' : null);
+    } catch (error) {
+      dropConnection(error instanceof Error ? error.message : 'Could not connect the editor.');
+    } finally {
+      connectingRef.current = false;
+      setConnecting(false);
+    }
+  });
+
+  const disconnect = useEffectEvent(() => {
+    const current = connectionRef.current;
+    connectionRef.current = null;
+    if (resumeKey) writeResumeToken(resumeKey, null);
+    setConnection(null);
     setError(null);
     setCommandError(false);
-    try {
-      const response = await fetch('/api/mcp/editor', {
-        method: 'DELETE',
-        headers: { Authorization: `Bearer ${current.editorToken}` },
-      });
-      if (!response.ok)
-        throw new Error(
-          'Could not revoke MCP on the server; the connection will expire within 20 seconds.',
-        );
-      setActivity(null);
-    } catch (error) {
-      setError(error instanceof Error ? error.message : 'Could not disable MCP.');
-    } finally {
-      setBusy(false);
-    }
-  }
+    setActivity(null);
+    clearShared();
+    if (!current) return;
+    fetch('/api/mcp/editor', {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${current.editorToken}` },
+    }).catch((error: unknown) => {
+      console.error('Could not disconnect the MCP editor.', error);
+    });
+  });
+
+  useEffect(() => {
+    if (wantConnected && !connection && !retryBlocked) connect().catch(() => undefined);
+    else if (!wantConnected && (connection || connectionRef.current)) disconnect();
+  }, [wantConnected, connection, retryBlocked]);
 
   const execute = useEffectEvent(
     async (pending: PendingCommand, assertConnected: () => void): Promise<CommandResult> => {
@@ -304,8 +383,12 @@ export function McpPanel({
         setCommandError(false);
         setActivity(`Running ${command.tool}...`);
         const data = await onCommand(command, assertConnected);
+        const result =
+          command.tool === 'export_scene_bundle' && data instanceof Blob
+            ? await uploadSceneBundle(command.input.uploadId, data)
+            : data;
         setActivity(`Completed ${command.tool}.`);
-        return { data };
+        return { data: result };
       } catch (error) {
         const message = error instanceof Error ? error.message : 'Editor command failed.';
         setCommandError(true);
@@ -333,7 +416,7 @@ export function McpPanel({
         const response = await fetch('/api/mcp/editor', {
           method: 'POST',
           headers,
-          body: JSON.stringify({ completion }),
+          body: JSON.stringify({ completion, scene: sceneRef.current, active: tabIsActive() }),
           signal: controller.signal,
         });
         const body = await response.json();
@@ -341,6 +424,7 @@ export function McpPanel({
         if (stopped) return;
         setImages(body.images ?? []);
         setDatasets(body.datasets ?? []);
+        setReplication(body.replication ?? null);
         const polledJobs: ImageJobSummary[] = body.jobs ?? [];
         setJobs(polledJobs);
         // Show agent-generated objects in the Asset Browser without a manual refresh.
@@ -376,459 +460,295 @@ export function McpPanel({
         }
       } catch (error) {
         if (stopped) return;
-        setError(error instanceof Error ? error.message : 'MCP editor connection failed.');
-        connectionRef.current = null;
-        setConnection(null);
+        dropConnection(error instanceof Error ? error.message : 'MCP editor connection failed.');
       }
     }
     poll();
+    // A reload or closed tab suspends the session, so the editor resumes after a reload.
+    const suspend = () =>
+      fetch('/api/mcp/editor?suspend=1', { method: 'DELETE', headers, keepalive: true }).catch(
+        (error: unknown) => {
+          console.error('Could not suspend the MCP editor connection.', error);
+        },
+      );
+    window.addEventListener('pagehide', suspend);
     return () => {
       stopped = true;
       controller.abort();
       clearTimeout(timer);
+      window.removeEventListener('pagehide', suspend);
       if (connectionRef.current === connection) {
         revokeTimerRef.current = setTimeout(() => {
           revokeTimerRef.current = null;
-          fetch('/api/mcp/editor', { method: 'DELETE', headers, keepalive: true }).catch(
-            (error: unknown) => {
-              console.error('Could not revoke MCP editor connection during cleanup.', error);
-            },
-          );
+          suspend().catch(() => undefined);
         }, 0);
       }
     };
   }, [connection, queryClient]);
 
-  const config = JSON.stringify(
-    {
-      servers: {
-        'scene-builder': {
-          type: 'http',
-          url: `${baseUrl}/api/mcp`,
-          headers: { Authorization: 'Bearer ${input:sceneBuilderToken}' },
-        },
-      },
-      inputs: [
-        {
-          id: 'sceneBuilderToken',
-          type: 'promptString',
-          description: 'Paste the token from Scene Builder MCP',
-          password: true,
-        },
-      ],
-    },
-    null,
-    2,
-  );
-
-  const status = busy
-    ? transition
-    : commandBusy
-      ? 'Busy'
-      : error || commandError
-        ? 'Error'
-        : connection
-          ? 'Ready'
-          : 'Off';
-  const statusColor =
-    busy || commandBusy
-      ? 'bg-yellow-400'
-      : error || commandError
-        ? 'bg-red-400'
-        : connection
-          ? 'bg-green-400'
-          : 'bg-white';
-
-  async function copy(value: string, kind: 'token' | 'config') {
-    try {
-      await copyText(value);
-      setCopied(kind);
-      setCopyError(null);
-    } catch {
-      setCopyError('Copy failed. Select and copy the field manually.');
-    }
-  }
-
-  const toggle = () => {
-    setCopied(null);
-    setCopyError(null);
-    if (connection) disable();
-    else enable();
-  };
+  const status: McpStatus | undefined = unavailableReason
+    ? { label: 'Not connected', color: 'bg-white' }
+    : connecting || (!connection && !error)
+      ? { label: 'Connecting', color: 'bg-yellow-400', pulse: true }
+      : commandBusy
+        ? { label: 'Busy', color: 'bg-yellow-400', pulse: true }
+        : // A rejected agent command is shown in the activity line, not as a connection error.
+          error
+          ? { label: 'Error', color: 'bg-red-400' }
+          : undefined;
 
   return (
-    <>
-      <div
-        role="group"
-        aria-label="MCP server"
-        className="flex shrink-0 items-center gap-2 border-l border-border pl-3"
-      >
-        <button
-          type="button"
-          aria-label="MCP settings"
-          aria-haspopup="dialog"
-          aria-expanded={open}
-          title={`MCP: ${status}`}
-          onClick={() => setOpen(true)}
-          className="flex h-7 items-center gap-1.5 rounded px-1 text-[11px] text-muted outline-none transition-colors hover:bg-surface-hover hover:text-foreground focus-visible:ring-2 focus-visible:ring-accent/60"
-        >
-          <span
-            role="status"
-            aria-label={`MCP status: ${status}`}
-            className={cn(
-              'size-1.5 rounded-full',
-              statusColor,
-              (busy || commandBusy) && 'animate-pulse',
-            )}
-          />
-          <span className="font-medium tracking-wide">MCP</span>
-          <Settings2 className="size-3" />
-        </button>
-        <ToggleSwitch
-          checked={Boolean(connection)}
-          disabled={busy || (!connection && Boolean(unavailableReason))}
-          label="MCP server"
-          title={unavailableReason ?? `MCP: ${status}`}
-          onToggle={toggle}
-        />
-      </div>
-      <Dialog
-        open={open}
-        className="max-h-[90vh] max-w-xl overflow-y-auto"
-        title="MCP"
-        description="Let a trusted AI agent build this scene."
-        onClose={() => setOpen(false)}
-      >
-        <div className="space-y-4 text-xs">
-          <div className="flex items-center justify-between rounded border border-border bg-surface-raised px-3 py-2.5">
-            <span className="flex items-center gap-2">
-              <span className={cn('size-2 rounded-full', statusColor)} />
-              {status}
-            </span>
-            <ToggleSwitch
-              checked={Boolean(connection)}
-              disabled={busy || (!connection && Boolean(unavailableReason))}
-              label="Enable MCP"
-              onToggle={toggle}
+    <McpAppControl className="border-l border-border pl-3" status={status} note={unavailableReason}>
+      {connection && (
+        <>
+          <section aria-label="Images for agent" className="space-y-2">
+            <div className="flex items-center justify-between text-muted">
+              <span>Images for image-to-3D</span>
+              <Button
+                size="sm"
+                variant="ghost"
+                className="h-6 text-[11px]"
+                disabled={images.length >= 8}
+                onClick={() => imageInputRef.current?.click()}
+              >
+                <ImagePlus />
+                Share image
+              </Button>
+            </div>
+            <input
+              ref={imageInputRef}
+              type="file"
+              aria-label="Image to share with the agent"
+              accept="image/png,image/jpeg,image/webp"
+              className="hidden"
+              onChange={(event) => {
+                const file = event.target.files?.[0];
+                event.target.value = '';
+                if (file) shareImage(file);
+              }}
             />
-          </div>
-          {connection && (
-            <>
-              <label className="block">
-                <span className="mb-1.5 flex items-center justify-between text-muted">
-                  Token
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    className="h-6 text-[11px]"
-                    onClick={() => void copy(connection.agentToken, 'token')}
+            {images.length > 0 && (
+              <ul className="divide-y divide-border rounded border border-border">
+                {images.map((image) => (
+                  <li
+                    key={image.id}
+                    className="flex items-center justify-between gap-2 px-3 py-1.5"
                   >
-                    {copied === 'token' ? <Check /> : <Copy />}
-                    {copied === 'token' ? 'Copied' : 'Copy'}
-                  </Button>
-                </span>
-                <input
-                  aria-label="MCP connection token"
-                  type="password"
-                  readOnly
-                  value={connection.agentToken}
-                  className="mt-1 w-full border border-border bg-surface-raised p-2 font-mono"
-                  onFocus={(event) => event.target.select()}
-                />
-              </label>
-              <div className="flex items-center justify-between text-muted">
-                <span>VS Code · .vscode/mcp.json</span>
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  className="h-6 text-[11px]"
-                  onClick={() => void copy(config, 'config')}
-                >
-                  {copied === 'config' ? <Check /> : <Copy />}
-                  {copied === 'config' ? 'Copied' : 'Copy config'}
-                </Button>
-              </div>
-              <details className="rounded border border-border bg-surface-raised">
-                <summary className="cursor-pointer px-3 py-2 text-muted">Configuration</summary>
-                <textarea
-                  aria-label="MCP client configuration"
-                  readOnly
-                  value={config}
-                  rows={9}
-                  className="w-full border border-border bg-surface-raised p-2 font-mono"
-                  onFocus={(event) => event.target.select()}
-                />
-              </details>
-              <section aria-label="Images for agent" className="space-y-2">
-                <div className="flex items-center justify-between text-muted">
-                  <span>Images for image-to-3D</span>
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    className="h-6 text-[11px]"
-                    disabled={images.length >= 8}
-                    onClick={() => imageInputRef.current?.click()}
-                  >
-                    <ImagePlus />
-                    Share image
-                  </Button>
-                </div>
-                <input
-                  ref={imageInputRef}
-                  type="file"
-                  aria-label="Image to share with the agent"
-                  accept="image/png,image/jpeg,image/webp"
-                  className="hidden"
-                  onChange={(event) => {
-                    const file = event.target.files?.[0];
-                    event.target.value = '';
-                    if (file) shareImage(file);
-                  }}
-                />
-                {images.length > 0 && (
-                  <ul className="divide-y divide-border rounded border border-border">
-                    {images.map((image) => (
-                      <li
-                        key={image.id}
-                        className="flex items-center justify-between gap-2 px-3 py-1.5"
-                      >
-                        <span className="min-w-0 truncate">
-                          {image.name}
-                          <span className="text-muted">
-                            {' '}
-                            · {(image.sizeBytes / 1024 / 1024).toFixed(1)} MB
-                            {image.source === 'agent' && ' · from agent'}
-                          </span>
-                        </span>
-                        <Button
-                          size="sm"
-                          variant="ghost"
-                          className="h-6 px-1"
-                          aria-label={`Remove ${image.name}`}
-                          onClick={() => void removeImage(image.id)}
-                        >
-                          <X />
-                        </Button>
-                      </li>
-                    ))}
-                  </ul>
-                )}
-                {jobs.slice(-3).map((job) => (
-                  <p
-                    key={job.id}
-                    role="status"
-                    aria-label={`Image-to-3D job for ${job.imageName}`}
-                    className={cn(
-                      'break-words text-[11px]',
-                      job.status === 'failed' ? 'text-danger' : 'text-muted',
-                    )}
-                  >
-                    {job.imageName}:{' '}
-                    {job.status === 'running'
-                      ? job.stage
-                      : job.status === 'succeeded'
-                        ? 'Saved to Assets.'
-                        : job.error}
-                  </p>
-                ))}
-              </section>
-              <section aria-label="Robot recording for agent" className="space-y-2">
-                <div className="flex items-center justify-between text-muted">
-                  <span title="A real robot recording, as a zip of a LeRobot v3 dataset folder. The agent rebuilds its workspace: cameras, layout, and start pose.">
-                    Robot recording (LeRobot v3 zip)
-                  </span>
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    className="h-6 text-[11px]"
-                    disabled={datasets.length >= 1 || Boolean(datasetImporting)}
-                    onClick={() => datasetInputRef.current?.click()}
-                  >
-                    <FolderUp />
-                    Share recording
-                  </Button>
-                </div>
-                <input
-                  ref={datasetInputRef}
-                  type="file"
-                  aria-label="Recording to share with the agent"
-                  accept=".zip,application/zip"
-                  className="hidden"
-                  onChange={(event) => {
-                    const file = event.target.files?.[0];
-                    event.target.value = '';
-                    if (file) shareDataset(file);
-                  }}
-                />
-                {datasetImporting && (
-                  <p role="status" className="text-[11px] text-muted">
-                    Importing {datasetImporting}…
-                  </p>
-                )}
-                {datasets.length > 0 && (
-                  <ul className="divide-y divide-border rounded border border-border">
-                    {datasets.map((dataset) => (
-                      <li
-                        key={dataset.id}
-                        className="flex items-center justify-between gap-2 px-3 py-1.5"
-                      >
-                        <span className="min-w-0 truncate">
-                          {dataset.name}
-                          <span className="text-muted">
-                            {' '}
-                            · {dataset.totalEpisodes} episode
-                            {dataset.totalEpisodes === 1 ? '' : 's'} · {dataset.cameras.length}{' '}
-                            camera{dataset.cameras.length === 1 ? '' : 's'}
-                            {dataset.robotType && ` · ${dataset.robotType}`}
-                            {dataset.source === 'agent' && ' · from agent'}
-                          </span>
-                        </span>
-                        <Button
-                          size="sm"
-                          variant="ghost"
-                          className="h-6 px-1"
-                          aria-label={`Remove ${dataset.name}`}
-                          onClick={() => void removeDataset(dataset.id)}
-                        >
-                          <X />
-                        </Button>
-                      </li>
-                    ))}
-                  </ul>
-                )}
-              </section>
-              {exposedTools.includes('import_robot') && (
-                <section aria-label="Robots for agent" className="space-y-2">
-                  <div className="flex items-center justify-between text-muted">
-                    <span title="A USD or MJCF robot as a ZIP. The agent converts it into a robot of this project and adds it to the scene.">
-                      Robot import (USD or MJCF zip)
+                    <span className="min-w-0 truncate">
+                      {image.name}
+                      <span className="text-muted">
+                        {' '}
+                        · {formatBytes(image.sizeBytes)}
+                        {image.source === 'agent' && ' · from agent'}
+                      </span>
                     </span>
                     <Button
                       size="sm"
                       variant="ghost"
-                      className="h-6 text-[11px]"
-                      disabled={!projectId || robots.length >= 2 || Boolean(robotSharing)}
-                      title={
-                        projectId ? undefined : 'Open a scene from a project to import robots.'
-                      }
-                      onClick={() => robotInputRef.current?.click()}
+                      className="h-6 px-1"
+                      aria-label={`Remove ${image.name}`}
+                      onClick={() => void removeImage(image.id)}
                     >
-                      <FolderUp />
-                      Share robot ZIP
+                      <X />
                     </Button>
-                  </div>
-                  <input
-                    ref={robotInputRef}
-                    type="file"
-                    aria-label="Robot ZIP to share with the agent"
-                    accept=".zip,application/zip"
-                    className="hidden"
-                    onChange={(event) => {
-                      const file = event.target.files?.[0];
-                      event.target.value = '';
-                      if (file) shareRobot(file);
-                    }}
-                  />
-                  {robotSharing && (
-                    <p role="status" className="text-[11px] text-muted">
-                      Sharing {robotSharing}…
-                    </p>
-                  )}
-                  {robots.length > 0 && (
-                    <ul className="divide-y divide-border rounded border border-border">
-                      {robots.map((robot) => (
-                        <li
-                          key={robot.id}
-                          className="flex items-center justify-between gap-2 px-3 py-1.5"
-                        >
-                          <span className="min-w-0 truncate">
-                            {robot.name}
-                            <span className="text-muted">
-                              {' '}
-                              · {(robot.sizeBytes / 1024 / 1024).toFixed(1)} MB
-                              {robot.source === 'agent' && ' · from agent'}
-                            </span>
-                          </span>
-                          <Button
-                            size="sm"
-                            variant="ghost"
-                            className="h-6 px-1"
-                            aria-label={`Remove ${robot.name}`}
-                            onClick={() => void removeRobot(robot.id)}
-                          >
-                            <X />
-                          </Button>
-                        </li>
-                      ))}
-                    </ul>
-                  )}
-                  {robotJobs.slice(-3).map((job) => (
-                    <p
-                      key={job.id}
-                      role="status"
-                      aria-label={`Robot import job for ${job.fileName}`}
-                      className={cn(
-                        'break-words text-[11px]',
-                        job.status === 'failed' ? 'text-danger' : 'text-muted',
-                      )}
-                    >
-                      {job.fileName}:{' '}
-                      {job.status === 'running'
-                        ? job.stage
-                        : job.status === 'succeeded'
-                          ? `Saved to Robots as ${job.robot?.name}.`
-                          : job.error}
-                    </p>
-                  ))}
-                </section>
-              )}
-            </>
-          )}
-          <fieldset className="rounded border border-border">
-            <legend className="px-1 text-muted">
-              Agent tools · {exposedTools.length} of {MCP_TOOL_NAMES.length} exposed
-            </legend>
-            <ul className="divide-y divide-border">
-              {MCP_TOOL_NAMES.map((name) => {
-                const required = REQUIRED_MCP_TOOLS.includes(name);
-                return (
-                  <li key={name} className="flex items-center justify-between gap-3 px-3 py-2">
-                    <span className="min-w-0">
-                      <span className="block font-mono">{name}</span>
-                      <span className="block text-[11px] text-muted">
-                        {MCP_TOOL_SUMMARIES[name]}
+                  </li>
+                ))}
+              </ul>
+            )}
+            {jobs.slice(-3).map((job) => (
+              <p
+                key={job.id}
+                role="status"
+                aria-label={`Image-to-3D job for ${job.imageName}`}
+                className={cn(
+                  'break-words text-[11px]',
+                  job.status === 'failed' ? 'text-danger' : 'text-muted',
+                )}
+              >
+                {job.imageName}:{' '}
+                {job.status === 'running'
+                  ? job.stage
+                  : job.status === 'succeeded'
+                    ? 'Saved to Assets.'
+                    : job.error}
+              </p>
+            ))}
+          </section>
+          <section aria-label="Robot recording for agent" className="space-y-2">
+            <div className="flex items-center justify-between text-muted">
+              <span title="Real robot recordings: a zip of a LeRobot v3 dataset folder. The agent rebuilds its workspace: cameras, layout, and start pose.">
+                Robot recordings (LeRobot v3 zip)
+              </span>
+              <Button
+                size="sm"
+                variant="ghost"
+                className="h-6 text-[11px]"
+                disabled={datasets.length >= MAX_SHARED_DATASETS || Boolean(datasetImporting)}
+                onClick={() => datasetInputRef.current?.click()}
+              >
+                <FolderUp />
+                Share recording
+              </Button>
+            </div>
+            <input
+              ref={datasetInputRef}
+              type="file"
+              aria-label="Recording to share with the agent"
+              accept=".zip,application/zip"
+              className="hidden"
+              onChange={(event) => {
+                const file = event.target.files?.[0];
+                event.target.value = '';
+                if (file) shareDataset(file);
+              }}
+            />
+            {datasetImporting && (
+              <p role="status" className="text-[11px] text-muted">
+                Importing {datasetImporting}…
+              </p>
+            )}
+            {datasets.length > 0 && (
+              <ul className="divide-y divide-border rounded border border-border">
+                {datasets.map((dataset) => (
+                  <li
+                    key={dataset.id}
+                    className="flex items-center justify-between gap-2 px-3 py-1.5"
+                  >
+                    <span className="min-w-0 truncate">
+                      {dataset.name}
+                      <span className="text-muted">
+                        {' '}
+                        · {dataset.totalEpisodes} episode
+                        {dataset.totalEpisodes === 1 ? '' : 's'} · {dataset.cameras.length} camera
+                        {dataset.cameras.length === 1 ? '' : 's'}
+                        {dataset.robotType && ` · ${dataset.robotType}`}
+                        {dataset.source === 'agent' && ' · from agent'}
                       </span>
                     </span>
-                    <ToggleSwitch
-                      checked={required || exposedTools.includes(name)}
-                      disabled={required}
-                      label={`Expose ${name}`}
-                      title={
-                        required ? 'Required: every edit needs its scene revision.' : undefined
-                      }
-                      onToggle={() => void toggleTool(name)}
-                    />
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      className="h-6 px-1"
+                      aria-label={`Remove ${dataset.name}`}
+                      onClick={() => void removeDataset(dataset.id)}
+                    >
+                      <X />
+                    </Button>
                   </li>
-                );
-              })}
-            </ul>
-          </fieldset>
-          {activity && (
-            <p
-              role="status"
-              className={cn('break-words text-[11px]', commandError ? 'text-danger' : 'text-muted')}
-            >
-              {activity}
-            </p>
+                ))}
+              </ul>
+            )}
+          </section>
+          {exposedTools.includes('import_robot') && (
+            <section aria-label="Robots for agent" className="space-y-2">
+              <div className="flex items-center justify-between text-muted">
+                <span title="A USD or MJCF robot as a ZIP. The agent converts it into a robot of this project and adds it to the scene.">
+                  Robot import (USD or MJCF zip)
+                </span>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  className="h-6 text-[11px]"
+                  disabled={!projectId || robots.length >= 2 || Boolean(robotSharing)}
+                  title={
+                    !projectId
+                      ? 'Open a scene from a project to import robots.'
+                      : robots.length >= 2
+                        ? 'Two robot ZIPs are shared; remove one to share another.'
+                        : undefined
+                  }
+                  onClick={() => robotInputRef.current?.click()}
+                >
+                  <FolderUp />
+                  Share robot ZIP
+                </Button>
+              </div>
+              <input
+                ref={robotInputRef}
+                type="file"
+                aria-label="Robot ZIP to share with the agent"
+                accept=".zip,application/zip"
+                className="hidden"
+                onChange={(event) => {
+                  const file = event.target.files?.[0];
+                  event.target.value = '';
+                  if (file) shareRobot(file);
+                }}
+              />
+              {robotSharing && (
+                <p role="status" className="text-[11px] text-muted">
+                  Sharing {robotSharing}…
+                </p>
+              )}
+              {robots.length > 0 && (
+                <ul className="divide-y divide-border rounded border border-border">
+                  {robots.map((robot) => (
+                    <li
+                      key={robot.id}
+                      className="flex items-center justify-between gap-2 px-3 py-1.5"
+                    >
+                      <span className="min-w-0 truncate">
+                        {robot.name}
+                        <span className="text-muted">
+                          {' '}
+                          · {formatBytes(robot.sizeBytes)}
+                          {robot.source === 'agent' && ' · from agent'}
+                        </span>
+                      </span>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        className="h-6 px-1"
+                        aria-label={`Remove ${robot.name}`}
+                        onClick={() => void removeRobot(robot.id)}
+                      >
+                        <X />
+                      </Button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+              {robots.length >= 2 && (
+                <p className="text-[11px] text-muted">
+                  At most two robot ZIPs at a time; remove one to share another.
+                </p>
+              )}
+              {robotJobs.slice(-3).map((job) => (
+                <p
+                  key={job.id}
+                  role="status"
+                  aria-label={`Robot import job for ${job.fileName}`}
+                  className={cn(
+                    'break-words text-[11px]',
+                    job.status === 'failed' ? 'text-danger' : 'text-muted',
+                  )}
+                >
+                  {job.fileName}:{' '}
+                  {job.status === 'running'
+                    ? job.stage
+                    : job.status === 'succeeded'
+                      ? `Saved to Robots as ${job.robot?.name}.`
+                      : job.error}
+                </p>
+              ))}
+            </section>
           )}
-          {unavailableReason && <p>{unavailableReason}</p>}
-          {(error || copyError) && (
-            <p role="alert" className="text-danger">
-              {error || copyError}
-            </p>
-          )}
-        </div>
-      </Dialog>
-    </>
+          <ReplicationSection plan={replication} onDecide={decideGate} />
+        </>
+      )}
+      {activity && (
+        <p
+          role="status"
+          className={cn('break-words text-[11px]', commandError ? 'text-danger' : 'text-muted')}
+        >
+          {activity}
+        </p>
+      )}
+      {error && (
+        <p role="alert" className="text-danger">
+          {error}
+        </p>
+      )}
+    </McpAppControl>
   );
 }

@@ -1,6 +1,8 @@
 # Copyright (C) 2026 Intel Corporation
 # SPDX-License-Identifier: Apache-2.0
 
+# Instruction text saved with the episode; required.
+string task
 ---
 bool success
 string message

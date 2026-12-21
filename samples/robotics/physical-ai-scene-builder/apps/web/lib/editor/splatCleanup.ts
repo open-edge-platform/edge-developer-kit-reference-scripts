@@ -156,7 +156,7 @@ export function cachedRemovedSplatIndices(
   if (!cleanupActive(cleanup)) return null;
   const key = JSON.stringify([cleanup, scale, rotation]);
   const hit = cache.get(points);
-  if (hit?.key === key) return hit.removed;
+  if (hit && hit.key === key) return hit.removed;
   const removed = removedSplatIndices(points, cleanup, scale, rotation);
   cache.set(points, { key, removed });
   return removed;

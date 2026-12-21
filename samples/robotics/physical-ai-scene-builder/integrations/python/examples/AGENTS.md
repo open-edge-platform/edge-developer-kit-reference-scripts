@@ -49,13 +49,17 @@ and read the failure reasons before changing any code.
 
 ## Parallel recording
 
-`so101/generate_dataset.py --workers N` hands the attempts to Physical AI Scene Builder, which records them in
-N parallel processes with its built-in SO-101 controller and default settings. Edits to
-`robotic_studio/robots/so101/` or tuning options in this folder do not affect `--workers` runs, so
-debug and tune without `--workers`, and use it only for the unmodified controller. It cannot be
-combined with `--check`, `--no-variation`, `--no-return-to-start`, or
-`--home-pose`; it always starts and ends at the default home pose; Ctrl+C
-cancels and keeps finished episodes.
+`so101/generate_dataset.py --workers N` records the attempts on this computer in N parallel
+processes with the built-in SO-101 controller and its default task and tuning, instead of driving
+the app frame by frame. Episodes go to `--output` (default `batch-datasets/<collection ID>`), not to
+the app's collection; convert them with `convert_to_lerobot.py --input <output>/dataset`. Progress
+and failure reasons are reported to the app, which shows them read-only in Generate. `--job FILE`
+reads states, episodes per state, and workers from a job file downloaded from
+Generate; command-line options override it. Tuning options in this folder do not apply to
+`--workers` runs, so debug and tune without `--workers`, and use it only for the unmodified
+controller. It cannot be combined with `--check`, `--no-variation`, `--no-return-to-start`, or
+`--home-pose`; it always starts and ends at the default home pose; Ctrl+C cancels and keeps
+finished episodes.
 
 ## Writing controllers
 

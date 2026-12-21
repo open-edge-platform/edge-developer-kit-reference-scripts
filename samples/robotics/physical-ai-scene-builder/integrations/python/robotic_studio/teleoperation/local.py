@@ -203,8 +203,9 @@ class LocalTeleoperation:
         self.session.reset(self.client_id, self.lease_id)
         return self._refresh()
 
-    def start_recording(self) -> str:
-        episode_id = self.session.start_recording(self.client_id, self.lease_id)
+    def start_recording(self, task: str | None = None) -> str:
+        prompt = task if task is not None else getattr(self, "task_prompt", None)
+        episode_id = self.session.start_recording(self.client_id, self.lease_id, task=prompt)
         attempt = self.session.recording_attempt
         self._recording_attempt = (
             None if attempt is None else RecordingAttempt(attempt["recordingIndex"], attempt["attemptSeed"])

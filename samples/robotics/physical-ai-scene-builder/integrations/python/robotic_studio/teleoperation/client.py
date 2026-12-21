@@ -1794,9 +1794,11 @@ class Teleoperation:
         self.local.synchronize(snapshot)
         return snapshot
 
-    def start_recording(self) -> str:
+    def start_recording(self, task: str | None = None) -> str:
+        """Start recording; ``task`` (or ``task_prompt``) is the episode's required instruction text."""
         lease_id = self._require_lease()
-        result = self._request("record.start", leaseId=lease_id)
+        prompt = task if task is not None else getattr(self, "task_prompt", None)
+        result = self._request("record.start", leaseId=lease_id, task=prompt)
         episode_id = result.get("episodeId")
         if not isinstance(episode_id, str) or not episode_id:
             raise TeleoperationProtocolError("Teleoperation record.start did not return an episode ID.")
@@ -1849,37 +1851,44 @@ class Teleoperation:
         lease_id = self._require_lease()
         self._request("record.discard", leaseId=lease_id)
 
-    def start_batch(
-        self,
-        *,
-        state_ids: Sequence[str] | str = "all",
-        episodes_per_state: int = 1,
-        workers: int = 1,
-        controller: str = "so101-pick-place",
-        egl_devices: Sequence[int] | None = None,
-    ) -> Mapping[str, Any]:
-        """Start batch generation in the native worker (requires the lease; see ``batch_status``)."""
+    def retry_recording(self) -> StateSnapshot:
+        """Discard the unsaved attempt and restore the selected state; saved episodes stay."""
         lease_id = self._require_lease()
-        result = self._request(
-            "batch.start",
-            leaseId=lease_id,
-            stateIds=list(state_ids) if isinstance(state_ids, Sequence) and not isinstance(state_ids, str) else state_ids,
-            episodesPerState=episodes_per_state,
-            workers=workers,
-            controller=controller,
-            **({"eglDevices": list(egl_devices)} if egl_devices is not None else {}),
+        minimum_sequence = self._last_sequence
+        result = self._request("record.retry", leaseId=lease_id)
+        state_id, state_revision = result.get("stateId"), result.get("stateRevision")
+        if not isinstance(state_id, str) or not isinstance(state_revision, int) or isinstance(state_revision, bool):
+            raise TeleoperationProtocolError("Teleoperation record.retry returned an invalid state.")
+        self._recording_attempt = None
+        snapshot = self._wait_for_snapshot(
+            minimum_sequence=minimum_sequence,
+            expected_state_revision=state_revision,
+            expected_step_id=0,
+            expected_state_id=state_id,
+            exact_step_id=True,
         )
+        self.local.synchronize(snapshot)
+        return snapshot
+
+    @property
+    def scene_bundle(self) -> SceneBundle:
+        """The extracted scene bundle this client simulates locally (for client-side batches)."""
+        return self._bundle
+
+    def report_batch(self, status: Mapping[str, Any]) -> Mapping[str, Any]:
+        """Publish a client-side batch status to the app, which shows it read-only (needs the lease).
+
+        ``status`` uses the ``robotic_studio.generation.batch.BatchJob`` status fields plus an
+        optional ``outcomes`` list (``planIndex``, ``stateId``, ``status``, ``reason``, ``message``)
+        and ``output`` (the local output directory).
+        """
+        lease_id = self._require_lease()
+        result = self._request("batch.report", leaseId=lease_id, batch=dict(status))
         return result.get("batch", {}) if isinstance(result.get("batch", {}), Mapping) else {}
 
     def batch_status(self) -> Mapping[str, Any]:
-        """Return the worker's batch status (no lease needed)."""
+        """Return the last batch status a client reported to the app (no lease needed)."""
         result = self._request("batch.status")
-        return result.get("batch", {}) if isinstance(result.get("batch", {}), Mapping) else {}
-
-    def cancel_batch(self) -> Mapping[str, Any]:
-        """Ask the worker to cancel the running batch; already resolved attempts stay committed."""
-        lease_id = self._require_lease()
-        result = self._request("batch.cancel", leaseId=lease_id)
         return result.get("batch", {}) if isinstance(result.get("batch", {}), Mapping) else {}
 
     def record(self) -> _RecordingContext:

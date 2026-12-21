@@ -14,17 +14,21 @@ Controls use world axes:
     a / d       +Y / -Y
     r / f       +Z / -Z
     space       toggle the gripper open / closed
+    x           retry: discard this attempt and put the robot and objects back at the start
     ?           print the controls
     q / Escape  quit
 
 Before running, open a saved SO-101 scene in **Generate** and click **Start streaming**. Then,
 from the extracted control examples, in an interactive terminal (Linux or macOS):
 
-    uv run --locked --extra teleoperation python so101/keyboard.py --connection-file connection.json
+    uv run --locked --extra teleoperation python so101/keyboard.py --connection-file connection.json \
+        --task-prompt "Put the yellow block into the box"
 
 Recording starts with the first movement and is saved when you quit. Every command is one dataset
 frame at the session's capture rate (30 FPS by default). Motion is physics-only by default, so
-recordings are eligible for training.
+recordings are eligible for training. ``--task-prompt`` (required unless ``--no-record``) sets the
+instruction saved with the episode. Retry (here, or **Retry episode** in Generate) keeps episodes
+already saved.
 """
 
 from __future__ import annotations
@@ -71,6 +75,7 @@ MOVEMENT_DELTAS: dict[str, tuple[float, float, float]] = {
     "f": (0.0, 0.0, -1.0),
 }
 HELP_KEY = "?"
+RETRY_KEY = "x"
 QUIT_KEYS = {"q", "\x1b", "\x03", "esc", "escape"}
 
 
@@ -85,7 +90,7 @@ def movement_delta(key: str, step_size: float) -> np.ndarray | None:
 def print_controls() -> None:
     print(
         "Controls: W/S = +X/-X, A/D = +Y/-Y, R/F = +Z/-Z, "
-        "Space = toggle gripper, ? = help, Q/Escape = quit."
+        "Space = toggle gripper, X = retry attempt, ? = help, Q/Escape = quit."
     )
 
 
@@ -169,6 +174,7 @@ class KeyboardTeleoperator:
         self.mujoco = mujoco
         self.model = model
         self.data = data
+        self.bindings = tuple(bindings)
         self.end_effector_site = end_effector_site
         self.arm_bindings = SO101.resolve_arm_bindings(bindings, arm_joints)
         self.gripper = SO101.resolve_gripper_binding(bindings, gripper_action)
@@ -197,6 +203,29 @@ class KeyboardTeleoperator:
             self.gripper_open_target + self.gripper_closed_target
         ) / 2.0
         self.recording_active = recording_active
+        self.state_revision = self._state_revision()
+
+    def _state_revision(self) -> int | None:
+        return getattr(getattr(self.client, "current_state", None), "state_revision", None)
+
+    def _resync(self) -> None:
+        """Adopt the session's state after a reset, so the next command starts from it."""
+        self.client.local.synchronize(self.client.current_state)
+        self.targets = self._current_targets(self.bindings)
+        self.joint_targets = self._current_joint_targets(self.bindings)
+        self.gripper_is_open = self._current_gripper_position() >= (
+            self.gripper_open_target + self.gripper_closed_target
+        ) / 2.0
+        self.recording_active = bool(getattr(self.client, "recording", False))
+        if not self.recording_active:
+            self.recording_owned = False
+        self.state_revision = self._state_revision()
+
+    def retry(self) -> None:
+        """Discard the unsaved attempt and restore the scene state; saved episodes stay."""
+        self.client.retry_recording()
+        self._resync()
+        print("Attempt discarded; the scene is back at its start. Recording restarts with your next move.")
 
     def _current_targets(self, bindings: Sequence[ActionBinding]) -> dict[str, float]:
         values: dict[str, float] = {}
@@ -329,6 +358,15 @@ class KeyboardTeleoperator:
         if normalized == HELP_KEY:
             print_controls()
             return "help"
+        revision = self._state_revision()
+        if revision is not None and self.state_revision is not None and revision != self.state_revision:
+            # Generate reset the scene (for example Retry episode): continue from the new state.
+            self._resync()
+            print("The scene was reset from Generate. Recording restarts with your next move.")
+            return "reset"
+        if normalized == RETRY_KEY:
+            self.retry()
+            return "retry"
         if normalized == " ":
             self._toggle_gripper()
             return "gripper"
@@ -350,6 +388,11 @@ def build_parser() -> argparse.ArgumentParser:
     add_connection_arguments(parser)
     parser.add_argument("--step-size", type=float, default=0.005, help="Distance per key press in metres (default: 0.005).")
     parser.add_argument("--no-record", action="store_true", help="Move the robot without recording an episode.")
+    parser.add_argument(
+        "--task-prompt",
+        help='Required unless --no-record: the instruction saved with the episode, e.g. "Put the '
+        'yellow block into the box".',
+    )
     add_verbose_argument(parser)
     # Advanced options, not shown in --help.
     parser.add_argument("--end-effector-site", default=SO101.end_effector_site, help=argparse.SUPPRESS)
@@ -364,6 +407,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> None:
     arguments = build_parser().parse_args(argv)
+    if not arguments.no_record and not (arguments.task_prompt or "").strip():
+        raise SystemExit('--task-prompt is required, e.g. --task-prompt "Put the yellow block into the box".')
     if arguments.step_size <= 0:
         raise SystemExit("--step-size must be positive.")
     if arguments.fps is not None and arguments.fps < 1:
@@ -373,6 +418,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     report = Reporter(verbose=arguments.verbose)
     mujoco = require_mujoco()
     client = connect(arguments, default_scene_bundle=Path(__file__).resolve().parent.parent / "scene.mujoco-scene")
+    client.task_prompt = arguments.task_prompt
     operator: KeyboardTeleoperator | None = None
     normal_exit = False
     try:

@@ -174,7 +174,7 @@ class LeRobotRunner(PolicyRunnerMixin):
         self.device = config.device
 
         policy_cls = get_policy_class(config.type)
-        self.policy = policy_cls.from_pretrained(self.checkpoint_path, config=config)
+        self.policy = self._load_policy(policy_cls, config)
         self.policy.eval()
         self.preprocessor, self.postprocessor = make_pre_post_processors(
             policy_cfg=config,
@@ -207,6 +207,16 @@ class LeRobotRunner(PolicyRunnerMixin):
         self._description: Mapping[str, Any] | None = None
         self._scene_fingerprint: str | None = None
         self._task_text = ''
+
+    def _load_policy(self, policy_cls: Any, config: Any) -> Any:
+        return policy_cls.from_pretrained(self.checkpoint_path, config=config)
+
+    def _instance_kwargs(self) -> dict[str, Any]:
+        return {
+            'device': str(self.device),
+            'action_steps': self.action_steps,
+            'temporal_ensemble': self.temporal_ensemble,
+        }
 
     @property
     def expected_state_shape(self) -> tuple[int, ...]:
@@ -306,12 +316,7 @@ class LeRobotRunner(PolicyRunnerMixin):
 
     def _make_policy_instance(self) -> LeRobotRunner:
         """Load an independent checkpoint instance for one ``per-env`` vector row."""
-        policy = type(self)(
-            self.checkpoint_path,
-            device=str(self.device),
-            action_steps=self.action_steps,
-            temporal_ensemble=self.temporal_ensemble,
-        )
+        policy = type(self)(self.checkpoint_path, **self._instance_kwargs())
         if self._description is not None:
             policy.validate_description(self._description)
         policy._task_text = self._task_text

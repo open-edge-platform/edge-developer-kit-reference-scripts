@@ -59,6 +59,37 @@ weights do not match. Export it in that download's own environment instead:
 `uv run --locked physicalai export --policy physicalai.policies.ACT --ckpt_path <ckpt> --backend openvino --output_dir <dir>`
 (`physicalai.policies.Pi05` for Pi0.5).
 
+## Convert a LeRobot ACT Checkpoint
+
+A LeRobot ACT checkpoint (`pretrained_model/` from `lerobot_train_act.sh`) converts to OpenVINO IR
+without retraining. The script loads it with LeRobot's own `ACTPolicy` and converts only the
+network. LeRobot's normalization and action chunking are kept, so the package runs through
+`lerobot_evaluate_act.py` like the original checkpoint:
+
+```sh
+uv sync --locked --extra openvino
+uv run --locked python lerobot_convert_act_to_openvino.py --checkpoint /path/to/checkpoints/last/pretrained_model
+uv run --locked python lerobot_evaluate_act.py --checkpoint /path/to/checkpoints/last/openvino --episodes 10
+```
+
+Before writing the package, the script runs PyTorch and OpenVINO (CPU, FP32) on the same fixed
+inputs, with batch sizes 1 and 2. It refuses the export if any predicted action differs by more
+than `--tolerance` (default `1e-3`, in normalized units: dataset standard deviations). The result
+is stored in the package's `openvino_act.json` with the checkpoint's hash and the library versions.
+
+| Option          | Meaning                                                                         |
+| --------------- | ------------------------------------------------------------------------------- |
+| `--output DIR`  | Write the package somewhere else (default: `openvino/` next to the checkpoint). |
+| `--int8`        | INT8 weights. The difference is reported, not enforced; compare success rates.  |
+| `--tolerance X` | Largest allowed difference.                                                     |
+| `--overwrite`   | Replace an existing package at the output path.                                 |
+
+When evaluating a package, `--openvino-device CPU|GPU|NPU` picks the device and
+`--openvino-precision f32|f16|bf16|default` the inference precision (default `f32`, the precision
+that was checked). Use the same seeds, `--action-steps`, and camera resolution as the PyTorch run
+to compare success rates fairly; the run record stores the framework, device, precision, and
+weights. Pi0.5 is not supported (text tokenization and flow-matching steps need their own export).
+
 ## Quick Start
 
 From the extracted archive root, install the extra for your checkpoint format. Install only the
@@ -114,6 +145,7 @@ evaluation-example/
 ├── physicalai_evaluate_act.py        # Evaluate a Physical AI ACT OpenVINO package
 ├── physicalai_convert_to_openvino.py # Convert a Physical AI training checkpoint
 ├── lerobot_evaluate_pi05.py          # Evaluate a LeRobot Pi0.5 checkpoint
-├── lerobot_evaluate_act.py           # Evaluate a LeRobot ACT checkpoint
+├── lerobot_evaluate_act.py           # Evaluate a LeRobot ACT checkpoint or its OpenVINO package
+├── lerobot_convert_act_to_openvino.py # Convert a LeRobot ACT checkpoint to OpenVINO IR
 └── robotic_studio/                   # Python SDK and evaluation helpers
 ```

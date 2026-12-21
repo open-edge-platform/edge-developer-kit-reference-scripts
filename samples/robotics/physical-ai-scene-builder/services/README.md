@@ -51,6 +51,23 @@ backend from a pinned CuMesh checkout with `services/cumesh-intel-sycl.patch` ap
 - The service defaults to `http://127.0.0.1:8000`. Set `ROBOTIC_STUDIO_TRELLIS_API_URL` in
   `apps/web/.env` to use another service address.
 
+## When Generation Fails
+
+The error names the failed step, how long it ran, what to try next, and a job ID. The same job ID
+appears in the server log as `[image-to-3d <job ID>]`, so you can match the error to the log lines.
+
+| Error | Meaning | Next step |
+| --- | --- | --- |
+| The image was rejected | The service could not read the image or the image is too large. | Use a PNG, JPEG, or WebP image under 20 MB that shows one object. |
+| The service is still starting | The service is loading its model and cannot take requests yet. | Wait until the service shows **Running**, then try again. |
+| The service is not running or stopped responding | No service answered, or it stopped answering during the request. | Start or restart the service and check its logs. |
+| The device ran out of memory | The service reported an out-of-memory error. | Choose the `512` quality, close other GPU workloads, or restart the service. |
+| Did not finish in time, cause unknown | The time limit passed while the service was still healthy. | Try the `512` quality, wait for other generations to finish, or raise `ROBOTIC_STUDIO_TRELLIS_TIMEOUT_MS` (milliseconds; default 600000). |
+| Could not generate a 3D model | The service returned another error, such as denied model access. | Read the error detail and check the service log for the job. |
+
+Out of memory is reported only when the service says so. A time-out by itself does not reveal the
+cause.
+
 ## Limitations
 
 - TRELLIS.2 requires authorized model access, compatible GPU hardware, and sufficient GPU memory.

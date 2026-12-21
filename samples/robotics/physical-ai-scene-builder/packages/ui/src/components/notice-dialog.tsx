@@ -4,14 +4,21 @@
 'use client';
 
 import { Check, CircleAlert, CircleCheck, Copy, Info, TriangleAlert } from 'lucide-react';
-import { createContext, useCallback, useContext, useState, type ReactNode } from 'react';
+import { createContext, useCallback, useContext, useRef, useState, type ReactNode } from 'react';
 
 import { cn } from '../lib/utils';
 import { copyText } from '../lib/clipboard';
 import { Button } from './button';
 import { Dialog } from './dialog';
+import { ToastViewport, type ActiveToast, type Toast } from './toast';
 
 export type NoticeTone = 'error' | 'warning' | 'info' | 'success';
+
+/** A follow-up the user can take from a notice; the dialog closes after it runs. */
+export interface NoticeAction {
+  label: string;
+  onClick: () => void;
+}
 
 /** A message that must be seen: a failed action, a partial result, or a confirmation. */
 export interface Notice {
@@ -24,6 +31,8 @@ export interface Notice {
   detailsLabel?: string;
   /** What the user can do next. */
   hint?: string;
+  /** Buttons shown before the dismiss button, such as Retry. */
+  actions?: readonly NoticeAction[];
 }
 
 export interface NoticeDialogProps {
@@ -107,6 +116,19 @@ export function NoticeDialog({ notice, onClose, actionLabel = 'OK', actions }: N
         )}
         {notice.hint && <p className="text-xs leading-relaxed text-muted">{notice.hint}</p>}
         <div className="flex justify-end gap-2">
+          {notice.actions?.map((action) => (
+            <Button
+              key={action.label}
+              type="button"
+              variant="outline"
+              onClick={() => {
+                action.onClick();
+                onClose();
+              }}
+            >
+              {action.label}
+            </Button>
+          ))}
           {actions}
           <Button type="button" variant="primary" onClick={onClose} autoFocus>
             {actionLabel}
@@ -118,21 +140,37 @@ export function NoticeDialog({ notice, onClose, actionLabel = 'OK', actions }: N
 }
 
 const NoticeContext = createContext<((notice: Notice) => void) | null>(null);
+const ToastContext = createContext<((toast: Toast) => void) | null>(null);
+
+const MAX_TOASTS = 4;
 
 /**
- * Hosts one NoticeDialog for a subtree. Notices raised while one is open are queued and shown in
- * order, so a panel never overwrites a message the user has not read yet.
+ * Hosts one NoticeDialog and one toast stack for a subtree. Notices raised while one is open are
+ * queued and shown in order, so a panel never overwrites a message the user has not read yet.
  */
 export function NoticeProvider({ children }: { children: ReactNode }) {
   const [queue, setQueue] = useState<readonly Notice[]>([]);
+  const [toasts, setToasts] = useState<readonly ActiveToast[]>([]);
+  const nextToastId = useRef(0);
   const show = useCallback((notice: Notice) => setQueue((current) => [...current, notice]), []);
+  const toast = useCallback((next: Toast) => {
+    const id = nextToastId.current++;
+    setToasts((current) => [...current, { ...next, id }].slice(-MAX_TOASTS));
+  }, []);
+  const dismissToast = useCallback(
+    (id: number) => setToasts((current) => current.filter((item) => item.id !== id)),
+    [],
+  );
   return (
     <NoticeContext.Provider value={show}>
-      {children}
-      <NoticeDialog
-        notice={queue[0] ?? null}
-        onClose={() => setQueue((current) => current.slice(1))}
-      />
+      <ToastContext.Provider value={toast}>
+        {children}
+        <NoticeDialog
+          notice={queue[0] ?? null}
+          onClose={() => setQueue((current) => current.slice(1))}
+        />
+        <ToastViewport toasts={toasts} onDismiss={dismissToast} />
+      </ToastContext.Provider>
     </NoticeContext.Provider>
   );
 }
@@ -141,5 +179,12 @@ export function NoticeProvider({ children }: { children: ReactNode }) {
 export function useNotice(): (notice: Notice) => void {
   const show = useContext(NoticeContext);
   if (!show) throw new Error('useNotice must be used inside a <NoticeProvider>');
+  return show;
+}
+
+/** Returns a function that shows a self-closing toast in the nearest NoticeProvider. */
+export function useToast(): (toast: Toast) => void {
+  const show = useContext(ToastContext);
+  if (!show) throw new Error('useToast must be used inside a <NoticeProvider>');
   return show;
 }

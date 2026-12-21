@@ -213,6 +213,10 @@ export function EarlierVersionView({
   }, [collectionId]);
 
   const current = detail?.id === collectionId ? detail : null;
+  const loadError = current?.error ?? null;
+  useEffect(() => {
+    if (loadError) showNotice({ tone: 'error', title: 'Version not loaded', message: loadError });
+  }, [loadError, showNotice]);
   const value = current?.value ?? null;
   const generated = value?.states.filter((state) => state.stateId !== 'state-000000') ?? [];
 
@@ -269,7 +273,6 @@ export function EarlierVersionView({
           <LoaderCircle className="size-3.5 animate-spin" /> Loading version
         </p>
       )}
-      {current?.error && <p className="text-[10px] text-danger">{current.error}</p>}
       {value && (
         <>
           <section className="space-y-1.5">

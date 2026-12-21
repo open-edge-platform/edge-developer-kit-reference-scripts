@@ -22,6 +22,8 @@ export const TELEOPERATION_DEFAULT_STREAM_HZ = 30;
 export const TELEOPERATION_MIN_STREAM_HZ = 1;
 export const TELEOPERATION_MAX_STREAM_HZ = 120;
 export const TELEOPERATION_MAX_PHYSICS_STEPS = 1_000;
+/** Longest recording task prompt (matches the Python session). */
+export const TELEOPERATION_MAX_TASK_CHARS = 500;
 /** Dataset frames (controller commands) per simulated second, like LeRobot recordings. */
 export const TELEOPERATION_DEFAULT_CAPTURE_FPS = 30;
 export const TELEOPERATION_MIN_CAPTURE_FPS = 1;
@@ -41,6 +43,12 @@ export interface TeleoperationSourceRandomizationV1 {
   yCm: EvaluationRange;
   yawDegrees: EvaluationRange;
   /**
+   * Opt-in tilt of the main object, degrees within ±90: roll about its X axis and pitch about its
+   * Y axis, applied after yaw. Poses that topple while settling are redrawn.
+   */
+  rollDegrees?: EvaluationRange;
+  pitchDegrees?: EvaluationRange;
+  /**
    * Extra free bodies placed after the main body, each offset from its authored pose. Draws that
    * overlap an already-placed body are retried, so several objects can share one region.
    */
@@ -53,6 +61,9 @@ export interface TeleoperationRandomizedObjectV1 {
   xCm: EvaluationRange;
   yCm: EvaluationRange;
   yawDegrees: EvaluationRange;
+  /** Opt-in tilt, as for the main object. */
+  rollDegrees?: EvaluationRange;
+  pitchDegrees?: EvaluationRange;
 }
 
 /**
@@ -144,6 +155,8 @@ export interface TeleoperationRandomizationSampleV1 {
   names?: string[];
   /** The rule a model sample was drawn from, kept so the state can be rebuilt in an edited scene. */
   rule?: ModelRandomizationRuleV1;
+  /** `[roll, pitch]` degrees applied after yaw; present when tilt randomization is on. */
+  tiltDegrees?: [number, number];
 }
 
 /** Where a generated state carried over from an earlier scene version was rebuilt from. */
@@ -340,17 +353,33 @@ export type TeleoperationCommandKindV1 =
   | 'record.stop'
   | 'record.save'
   | 'record.discard'
+  | 'record.retry'
   | 'episode.update'
   | 'episode.delete'
   | 'state.append'
   | 'states.import'
   | 'state.select'
   | 'state.delete'
-  | 'batch.start'
+  | 'states.check'
+  | 'states.check.status'
+  | 'states.check.cancel'
+  | 'batch.report'
   | 'batch.status'
-  | 'batch.cancel'
   | 'session.shutdown';
 
+/** One attempt of a client-side batch that did not record an episode. */
+export interface TeleoperationBatchOutcomeV1 {
+  planIndex: number;
+  stateId: TeleoperationStateId | null;
+  status: string | null;
+  reason: string | null;
+  message: string | null;
+}
+
+/**
+ * Progress of a batch run by an SDK client (`generate_dataset.py --workers`), reported with
+ * `batch.report` and shown read-only. Episodes stay in the client's output directory.
+ */
 export interface TeleoperationBatchStatusV1 {
   jobId: string;
   status: 'idle' | 'running' | 'completed' | 'cancelled' | 'failed';
@@ -360,10 +389,12 @@ export interface TeleoperationBatchStatusV1 {
   resolved: number;
   /** Resolved attempts that recorded an episode. */
   saved: number;
-  /** Episodes committed to the collection so far (in plan order; a cancel keeps the prefix). */
+  /** Episodes committed to the client's collection so far (in plan order). */
   committed: number;
   /** Resolved attempts without an episode (`resolved - saved`). */
   failed: number;
+  /** Planned attempts that never ran (the batch was cancelled or failed). */
+  skipped: number;
   failuresByReason: Record<string, number>;
   /** Recorded frames, including attempts still running. */
   recordedFrames: number;
@@ -372,9 +403,19 @@ export interface TeleoperationBatchStatusV1 {
   workerCount: number;
   /** Worker process crashes; the job fails on the third. */
   crashes: number;
-  /** CPU count of the worker host (upper bound for `workers`). */
+  /** CPU count of the worker host. */
   cpuCount: number;
   cancelRequested: boolean;
+  episodesPerState?: number;
+  stateCount?: number;
+  /** The newest attempts that did not record an episode, with their reasons. */
+  outcomes?: TeleoperationBatchOutcomeV1[];
+  /** Set for a status reported by a client. */
+  source?: 'client';
+  reportedBy?: string;
+  updatedAt?: string;
+  /** The client's output directory (on the client's computer). */
+  output?: string;
   /** Why the job failed (status `failed`). */
   error?: string;
 }
@@ -436,6 +477,8 @@ export interface TeleoperationPingCommandV1 extends TeleoperationCommandBaseV1 {
 
 export interface TeleoperationRecordStartCommandV1 extends TeleoperationCommandBaseV1 {
   command: 'record.start';
+  /** Instruction text saved on every frame (the dataset's task text); required. */
+  task: string;
 }
 
 export interface TeleoperationRecordStopCommandV1 extends TeleoperationCommandBaseV1 {
@@ -450,6 +493,11 @@ export interface TeleoperationRecordSaveCommandV1 extends TeleoperationCommandBa
 
 export interface TeleoperationRecordDiscardCommandV1 extends TeleoperationCommandBaseV1 {
   command: 'record.discard';
+}
+
+/** Discards the unsaved attempt and restores the selected state; saved episodes stay. */
+export interface TeleoperationRecordRetryCommandV1 extends TeleoperationCommandBaseV1 {
+  command: 'record.retry';
 }
 
 export interface TeleoperationEpisodeUpdateCommandV1 extends TeleoperationCommandBaseV1 {
@@ -484,6 +532,38 @@ export interface TeleoperationStateDeleteCommandV1 extends TeleoperationCommandB
   stateId: TeleoperationStateId;
 }
 
+/**
+ * Checks scenes for the SO-101 pick-and-place task on a private scene copy (same checks as
+ * `generate_dataset.py --check`). `'all'` means every generated scene, not the original.
+ */
+export interface TeleoperationStatesCheckCommandV1 extends TeleoperationCommandBaseV1 {
+  command: 'states.check';
+  stateIds: TeleoperationStateId[] | 'all';
+  /** Seconds each scene may take before it is reported as `check_timeout` (1-600, default 60). */
+  timeBudgetSeconds?: number;
+}
+
+/** One scene's check result; `reason` is a typed code such as `initial_overlap` or `ik_failed`. */
+export interface TeleoperationStateCheckResultV1 {
+  stateId: TeleoperationStateId;
+  ok: boolean;
+  level?: 'error' | 'warning';
+  reason?: string | null;
+  message?: string;
+  hint?: string | null;
+}
+
+/** A Check scenes run in its own worker process; poll it with `states.check.status`. */
+export interface TeleoperationStateCheckStatusV1 {
+  jobId: string;
+  status: 'idle' | 'running' | 'completed' | 'cancelled' | 'failed';
+  total: number;
+  checked: number;
+  timeBudgetSeconds?: number;
+  results: TeleoperationStateCheckResultV1[];
+  error?: string;
+}
+
 export interface TeleoperationShutdownCommandV1 extends TeleoperationCommandBaseV1 {
   command: 'session.shutdown';
 }
@@ -500,11 +580,13 @@ export type TeleoperationCommandV1 =
   | TeleoperationRecordStopCommandV1
   | TeleoperationRecordSaveCommandV1
   | TeleoperationRecordDiscardCommandV1
+  | TeleoperationRecordRetryCommandV1
   | TeleoperationEpisodeUpdateCommandV1
   | TeleoperationEpisodeDeleteCommandV1
   | TeleoperationStateAppendCommandV1
   | TeleoperationStateSelectCommandV1
   | TeleoperationStateDeleteCommandV1
+  | TeleoperationStatesCheckCommandV1
   | TeleoperationShutdownCommandV1;
 
 export type TeleoperationAttachmentKindV1 =
@@ -565,6 +647,13 @@ export type TeleoperationResultV1 =
     }
   | { kind: 'record.save'; episode: TeleoperationEpisodeSummaryV1 }
   | { kind: 'record.discard'; episodeId: string; discarded: true }
+  | {
+      kind: 'record.retry';
+      discardedEpisodeId: string | null;
+      stateId: TeleoperationStateId;
+      stateRevision: number;
+      stepId: number;
+    }
   | { kind: 'episode.update'; episode: TeleoperationEpisodeSummaryV1 }
   | { kind: 'episode.delete'; episode: TeleoperationEpisodeSummaryV1; deleted: true }
   | { kind: 'state.append'; state: TeleoperationStateSnapshotV1 }
@@ -576,6 +665,11 @@ export type TeleoperationResultV1 =
       activeStateId: TeleoperationStateId;
       stateRevision: number;
     }
+  | {
+      kind: 'states.check' | 'states.check.status' | 'states.check.cancel';
+      check: TeleoperationStateCheckStatusV1;
+    }
+  | { kind: 'batch.report' | 'batch.status'; batch: TeleoperationBatchStatusV1 }
   | { kind: 'session.shutdown'; stopped: true };
 
 export type TeleoperationErrorCode =
@@ -601,7 +695,7 @@ export type TeleoperationErrorCode =
   | 'CAPTURE_FAILED'
   | 'SESSION_STOPPING'
   | 'SESSION_INVALIDATED'
-  | 'BATCH_ACTIVE'
+  | 'CHECK_ACTIVE'
   | 'SAVE_IN_PROGRESS'
   | 'COLLECTION_LOCKED'
   | 'TRANSPORT_ERROR';
@@ -858,6 +952,11 @@ function validateProfile(input: unknown): EvaluationValidationResult<Teleoperati
       validateRange(randomization.xCm, '$.sourceRandomization.xCm', issues);
       validateRange(randomization.yCm, '$.sourceRandomization.yCm', issues);
       validateRange(randomization.yawDegrees, '$.sourceRandomization.yawDegrees', issues);
+      for (const key of ['rollDegrees', 'pitchDegrees'] as const) {
+        if (randomization[key] !== undefined) {
+          validateRange(randomization[key], `$.sourceRandomization.${key}`, issues);
+        }
+      }
       if (randomization.objects !== undefined) {
         if (!Array.isArray(randomization.objects)) {
           addIssue(issues, '$.sourceRandomization.objects', 'must be an array', 'type');
@@ -877,6 +976,9 @@ function validateProfile(input: unknown): EvaluationValidationResult<Teleoperati
             validateRange(object.xCm, `${path}.xCm`, issues);
             validateRange(object.yCm, `${path}.yCm`, issues);
             validateRange(object.yawDegrees, `${path}.yawDegrees`, issues);
+            for (const key of ['rollDegrees', 'pitchDegrees'] as const) {
+              if (object[key] !== undefined) validateRange(object[key], `${path}.${key}`, issues);
+            }
           });
         }
       }
@@ -1087,14 +1189,24 @@ export function validateTeleoperationCommandV1(
         }
       }
     }
+  } else if (command === 'record.start') {
+    const task = input.task;
+    if (typeof task !== 'string' || !task.trim() || task.length > TELEOPERATION_MAX_TASK_CHARS) {
+      addIssue(
+        issues,
+        '$.task',
+        `is required: text of at most ${TELEOPERATION_MAX_TASK_CHARS} characters`,
+        'value',
+      );
+    }
   } else if (
     command !== 'describe' &&
     command !== 'reset' &&
     command !== 'release' &&
     command !== 'ping' &&
-    command !== 'record.start' &&
     command !== 'record.stop' &&
     command !== 'record.discard' &&
+    command !== 'record.retry' &&
     command !== 'session.shutdown'
   ) {
     addIssue(issues, '$.command', 'is not supported', 'value');

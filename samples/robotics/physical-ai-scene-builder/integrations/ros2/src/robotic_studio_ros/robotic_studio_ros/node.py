@@ -149,7 +149,9 @@ class StudioBridge(Node):
             self.worker.reject(str(error))
             self.get_logger().warning(f"Rejected joint command: {error}")
 
-    async def _operation(self, operation: Operation, *, state_id: str = "", save: bool = True) -> Result:
+    async def _operation(
+        self, operation: Operation, *, state_id: str = "", save: bool = True, task: str = "",
+    ) -> Result:
         if len(self._pending_services) >= 16:
             return Result(0, False, "Too many outstanding Studio service requests.")
         view = self.worker.view
@@ -160,7 +162,7 @@ class StudioBridge(Node):
         future: Future[Result] = Future(executor=self.executor)
         self._pending_services[request_id] = future
         try:
-            self.worker.request(Request(request_id, operation, state_id=state_id, save=save))
+            self.worker.request(Request(request_id, operation, state_id=state_id, save=save, task=task))
         except ValueError as error:
             del self._pending_services[request_id]
             return Result(request_id, False, str(error))
@@ -186,7 +188,7 @@ class StudioBridge(Node):
     async def _start_recording(
         self, request: StartRecording.Request, response: StartRecording.Response,
     ) -> StartRecording.Response:
-        result = await self._operation("start_recording")
+        result = await self._operation("start_recording", task=request.task)
         response.success, response.message, response.episode_id = result.success, result.message, result.episode_id
         return response
 

@@ -11,6 +11,7 @@ import {
   events as createPointerEvents,
   useThree,
   type RootStore,
+  type ThreeEvent,
 } from '@react-three/fiber';
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useRef, useState } from 'react';
 import { BoxGeometry } from 'three';
@@ -21,6 +22,7 @@ import type { ViewportCameraPose } from '@/lib/editor/runtimeTransforms';
 import type { SplatCleanup } from '@/lib/editor/splatCleanup';
 import type { QuaternionTuple, SplatPoint, Vec3Tuple } from '@/lib/editor/splatCollision';
 import { prioritizeTransformGizmoHits } from '@/lib/editor/transformInteraction';
+import { viewCubeClickDirection, type Vec3 } from '@/lib/editor/viewCubeSnap';
 import { useEditorStore } from '@/lib/store/editorStore';
 import type {
   DraggedAssetPreview,
@@ -36,7 +38,12 @@ import { AuthoredCameraMarkers } from './ViewportCameraMarkers';
 import { GenerationZone, type GenerationZoneTarget } from './ViewportGenerationZone';
 import { CameraPreviewWindow } from './ViewportCameraPreview';
 import { AuthoredSceneLighting } from './ViewportLighting';
-import { CameraPoseTracker, ViewportNavigation } from './ViewportNavigation';
+import {
+  CameraPoseTracker,
+  PoleOrbit,
+  ViewCubeSnapper,
+  ViewportNavigation,
+} from './ViewportNavigation';
 import { PlacementDropSurface, PlacementPreview } from './ViewportPlacement';
 import { SimulationGeoms } from './ViewportSimulationGeoms';
 import { TransformReadoutOverlay } from './ViewportTransformGuides';
@@ -97,6 +104,46 @@ function RedrawOnResume({ paused }: { paused: boolean }) {
   return null;
 }
 
+/**
+ * CAD-style view cube: light faces, dark labels and edges, accent on hover. drei tints the face
+ * texture with hoverColor, so faces must be light for hover to show. Clicks go to ViewCubeSnapper
+ * instead of drei's tween, which loses the orbit distance and leaves Top/Bottom without a
+ * defined screen-up.
+ */
+function ViewCube({ snapRequestRef }: { snapRequestRef: React.MutableRefObject<Vec3 | null> }) {
+  const invalidate = useThree((state) => state.invalidate);
+  const handleClick = useCallback(
+    (event: ThreeEvent<MouseEvent>): null => {
+      event.stopPropagation();
+      const { x, y, z } = event.object.position;
+      const normal = event.face?.normal;
+      snapRequestRef.current = viewCubeClickDirection(
+        [x, y, z],
+        normal ? [normal.x, normal.y, normal.z] : null,
+      );
+      invalidate();
+      return null;
+    },
+    [invalidate, snapRequestRef],
+  );
+  return (
+    <>
+      <GizmoViewcube
+        color="#f3f4f6"
+        hoverColor="#ff8a3d"
+        textColor="#1a212b"
+        strokeColor="#9aa3b2"
+        font="700 24px ui-sans-serif, sans-serif"
+        onClick={handleClick}
+      />
+      <lineSegments scale={60} raycast={() => null}>
+        <edgesGeometry args={[VIEW_CUBE_BOX]} />
+        <lineBasicMaterial color="#1a212b" />
+      </lineSegments>
+    </>
+  );
+}
+
 export const Viewport = forwardRef<ViewportHandle, ViewportProps>(function Viewport(
   {
     paused = false,
@@ -139,6 +186,7 @@ export const Viewport = forwardRef<ViewportHandle, ViewportProps>(function Viewp
   const [marqueeEnd, setMarqueeEnd] = useState<MarqueePoint | null>(null);
   const [placementCandidate, setPlacementCandidate] = useState<PlacementCandidate | null>(null);
   const focusRequestRef = useRef<FocusRequest | null>(null);
+  const snapRequestRef = useRef<Vec3 | null>(null);
   const requestFocus = useCallback((ids: readonly string[]) => {
     focusRequestRef.current = { ids: [...ids] };
   }, []);
@@ -223,6 +271,8 @@ export const Viewport = forwardRef<ViewportHandle, ViewportProps>(function Viewp
         <RedrawOnResume paused={paused} />
         <CameraPoseTracker cameraPoseRef={cameraPoseRef} />
         <ViewportNavigation focusRequestRef={focusRequestRef} />
+        <ViewCubeSnapper snapRequestRef={snapRequestRef} />
+        <PoleOrbit />
         <color attach="background" args={['#08090c']} />
         <fog attach="fog" args={['#08090c', 14, 44]} />
 
@@ -323,19 +373,7 @@ export const Viewport = forwardRef<ViewportHandle, ViewportProps>(function Viewp
           target={[0, 0.35, 0]}
         />
         <GizmoHelper alignment="top-right" margin={[72, 72]}>
-          {/* CAD-style view cube: light faces, dark labels and edges, accent on hover. drei tints
-              the face texture with hoverColor, so faces must be light for hover to show. */}
-          <GizmoViewcube
-            color="#f3f4f6"
-            hoverColor="#ff8a3d"
-            textColor="#1a212b"
-            strokeColor="#9aa3b2"
-            font="700 24px ui-sans-serif, sans-serif"
-          />
-          <lineSegments scale={60} raycast={() => null}>
-            <edgesGeometry args={[VIEW_CUBE_BOX]} />
-            <lineBasicMaterial color="#1a212b" />
-          </lineSegments>
+          <ViewCube snapRequestRef={snapRequestRef} />
         </GizmoHelper>
       </Canvas>
       {editingId && (

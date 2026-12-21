@@ -42,15 +42,33 @@ states: set the count next to **Generate** and click it once. To train a policy,
 and more episodes per state do not make up for it; the script warns when there are fewer.
 
 ```sh
-uv run --locked --extra teleoperation python so101/generate_dataset.py
+uv run --locked --extra teleoperation python so101/generate_dataset.py --task-prompt "Put the yellow block into the box"
 ```
+
+Useful options for `generate_dataset.py`:
+
+- `--task-prompt "Put the yellow block into the box"` is required. It saves that instruction with
+  every episode and becomes the task text in the converted LeRobot dataset, so you can mix several
+  tasks for vision-language-action (VLA) training. The script stops if it is missing or blank.
+- `--preflight warn|exclude|off` checks every state before recording. `warn` (default) lists the
+  problems and records anyway, and `exclude` skips the states with problems. Each problem has a
+  reason: `initial_overlap`, `unreachable`, `grasp_blocked`, or `container_unreachable`.
+- `--allow-contact cube:tray:12` allows intended contact, such as stacking or a part in a fixture,
+  up to the given depth in millimetres (default 20). Repeat the option for more pairs.
+- The script exits with status 0 when at least one episode is saved. Add `--strict` to exit with
+  status 1 if any attempt fails or any state is skipped. `--report report.json` writes saved,
+  failed, and skipped counts with the reasons.
+
+In `keyboard.py`, press **X** to retry. This discards the current attempt and puts the robot and
+objects back where they started; episodes you already saved are kept. **Retry episode** in
+**Generate** does the same, and the keyboard client continues from the reset scene.
 
 Other examples, run from `python/`:
 
 | Command                                                                       | What it does                                               |
 | ----------------------------------------------------------------------------- | ---------------------------------------------------------- |
-| `uv run --locked --extra teleoperation python so101/pick_and_place.py`        | Record one pick-and-place attempt from the selected state. |
-| `uv run --locked --extra teleoperation python so101/keyboard.py`              | Control the robot with the keyboard.                       |
+| `uv run --locked --extra teleoperation python so101/pick_and_place.py --task-prompt "..."` | Record one pick-and-place attempt from the selected state. |
+| `uv run --locked --extra teleoperation python so101/keyboard.py --task-prompt "..."`       | Control the robot with the keyboard.                       |
 | `uv run --locked --extra teleoperation python teleoperation_joint_control.py` | Inspect joints and send joint or actuator targets.         |
 
 ## File Structure

@@ -58,8 +58,15 @@ export interface AutoLevelOutcome {
   message: string;
 }
 
+/** Scan upload state; owned by the editor so a running USDZ conversion survives panel switches. */
+export interface SplatUploadState {
+  converting: boolean;
+  note: string | null;
+  error: string | null;
+}
+
 /** Header check on the first 64 KB so a wrong file is rejected before it is loaded or uploaded. */
-async function splatFileProblemOf(file: File): Promise<string | null> {
+export async function splatFileProblemOf(file: File): Promise<string | null> {
   return splatFileProblem(new Uint8Array(await file.slice(0, 64 * 1024).arrayBuffer()), file.size);
 }
 
@@ -504,6 +511,7 @@ function TableStep({
  */
 export function SplatBrowserPanel({
   onFileSelected,
+  upload,
   onClear,
   onCalibrationChange,
   onAutoLevel,
@@ -521,7 +529,9 @@ export function SplatBrowserPanel({
   onDropOntoTable,
   onSelectTable,
 }: {
+  /** Receives the chosen file (.ply, .spz, or .usdz) and loads or converts it. */
   onFileSelected: (file: File) => void;
+  upload: SplatUploadState;
   onClear: () => void;
   /** Applies a calibration; returns a user-facing error when it could not be applied. */
   onCalibrationChange: (calibration: SplatCalibration) => string | null;
@@ -552,7 +562,7 @@ export function SplatBrowserPanel({
   onDropOntoTable: (names?: readonly string[]) => void;
   onSelectTable: (name: string) => void;
 }) {
-  const [uploadError, setUploadError] = useState<string | null>(null);
+  const { converting, note: conversionNote, error: uploadError } = upload;
   const [autoLevel, setAutoLevel] = useState<AutoLevelOutcome | null>(null);
   const [fineTuneOpen, setFineTuneOpen] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -573,16 +583,12 @@ export function SplatBrowserPanel({
           ref={inputRef}
           aria-label="Splat file"
           type="file"
-          accept=".ply,.spz"
+          accept=".ply,.spz,.usdz"
           className="hidden"
           onChange={(event) => {
             const file = event.target.files?.[0];
             event.target.value = '';
-            if (!file) return;
-            splatFileProblemOf(file).then((problem) => {
-              setUploadError(problem);
-              if (!problem) onFileSelected(file);
-            });
+            if (file) onFileSelected(file);
           }}
         />
 
@@ -607,6 +613,7 @@ export function SplatBrowserPanel({
                 variant="ghost"
                 aria-label="Replace splat"
                 title="Replace scan"
+                disabled={converting}
                 onClick={() => inputRef.current?.click()}
               >
                 <Upload />
@@ -624,15 +631,28 @@ export function SplatBrowserPanel({
           ) : (
             <button
               type="button"
-              aria-label="Upload .ply / .spz"
+              aria-label="Upload .ply / .spz / .usdz"
               title="Gaussian-splat scan of a real environment"
+              disabled={converting}
               className="flex w-full flex-col items-center gap-2 border border-dashed border-border px-3 py-8 text-muted transition-colors hover:border-accent hover:text-accent"
               onClick={() => inputRef.current?.click()}
             >
               <Upload className="size-5" />
-              <span className="text-xs text-foreground">Upload scan</span>
-              <span className="text-[10px]">.ply · .spz</span>
+              <span className="text-xs text-foreground">
+                {converting ? 'Converting USDZ…' : 'Upload scan'}
+              </span>
+              <span className="text-[10px]">.ply · .spz · .usdz (splat)</span>
             </button>
+          )}
+          {converting && splatSrc && (
+            <p className="mt-2 text-[11px] text-muted-foreground" role="status">
+              Converting USDZ…
+            </p>
+          )}
+          {conversionNote && (
+            <p className="mt-2 text-[11px] text-muted-foreground" role="status">
+              {conversionNote}
+            </p>
           )}
           {uploadError && <p className="mt-2 text-[11px] text-danger">{uploadError}</p>}
         </Step>

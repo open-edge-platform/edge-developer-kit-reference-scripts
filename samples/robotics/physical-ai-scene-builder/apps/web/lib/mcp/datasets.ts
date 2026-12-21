@@ -2,8 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { randomUUID } from 'node:crypto';
-import { mkdir, open, readFile, rm, writeFile } from 'node:fs/promises';
+import { createReadStream } from 'node:fs';
+import { mkdir, open, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 
 import { dataPath } from '@mujoco-studio/payload/storage';
 
@@ -15,9 +17,8 @@ import {
 import { runOneShotProcess } from '@/lib/process/runOneShotProcess';
 
 import { isEditorConnected, onEditorDisconnect } from './bridge';
+import { MAX_SHARED_DATASETS } from './contracts';
 
-/** One real recording per MCP connection for now. */
-const MAX_DATASETS = 1;
 export const MAX_DATASET_UPLOAD_BYTES = 2 * 1024 ** 3;
 const PREPARE_TIMEOUT_MS = 10 * 60_000;
 const READ_TIMEOUT_MS = 60_000;
@@ -93,7 +94,7 @@ onEditorDisconnect((editorToken) => {
   const session = datasetSessions.get(editorToken);
   datasetSessions.delete(editorToken);
   for (const dataset of session?.datasets.values() ?? []) {
-    void rm(dataset.directory, { recursive: true, force: true });
+    rm(dataset.directory, { recursive: true, force: true }).catch(() => undefined);
   }
 });
 
@@ -109,7 +110,7 @@ function removeStaleDatasets(): Promise<void> {
 
 function sessionFor(editorToken: string): DatasetSession {
   if (!isEditorConnected(editorToken)) {
-    throw new Error('MCP connection expired. Disable and enable MCP again.');
+    throw new Error('MCP connection expired. Turn MCP on again.');
   }
   let session = datasetSessions.get(editorToken);
   if (!session) {
@@ -181,8 +182,10 @@ export async function importDataset(
   if (!upload.body) throw new Error('Send the dataset zip as the request body.');
   await removeStaleDatasets();
   const session = sessionFor(editorToken);
-  if (session.datasets.size + session.importing >= MAX_DATASETS) {
-    throw new Error('Remove the shared dataset first; one recording can be shared at a time.');
+  if (session.datasets.size + session.importing >= MAX_SHARED_DATASETS) {
+    throw new Error(
+      `Remove a shared dataset first; ${MAX_SHARED_DATASETS} recordings can be shared at a time.`,
+    );
   }
   session.importing += 1;
   const id = randomUUID();
@@ -202,7 +205,7 @@ export async function importDataset(
       throw new Error('The dataset reader returned an unexpected folder.');
     }
     if (datasetSessions.get(editorToken) !== session) {
-      throw new Error('MCP connection expired. Disable and enable MCP again.');
+      throw new Error('MCP connection expired. Turn MCP on again.');
     }
     const dataset: Dataset = {
       id,
@@ -236,6 +239,43 @@ export function listDatasets(editorToken: string): SharedDatasetSummary[] {
   return [...(datasetSessions.get(editorToken)?.datasets.values() ?? [])].map(datasetSummary);
 }
 
+/** Where `import_dataset` reads recordings from: MCP_DATASET_IMPORT_DIR or the app data folder. */
+export function datasetImportFolder(): string {
+  return path.resolve(process.env.MCP_DATASET_IMPORT_DIR?.trim() || dataPath('dataset-imports'));
+}
+
+/** Imports a recording that is already on the server, from a file inside the import folder. */
+export async function importDatasetFromFolder(
+  editorToken: string,
+  relativePath: string,
+): Promise<SharedDatasetSummary> {
+  const folder = datasetImportFolder();
+  await mkdir(folder, { recursive: true, mode: 0o750 });
+  const root = await realpath(folder);
+  let file: string;
+  try {
+    file = await realpath(path.resolve(root, relativePath));
+  } catch {
+    throw new Error(
+      `No file '${relativePath}' in the import folder (importFolder in list_datasets).`,
+    );
+  }
+  // Symlinks and '..' are resolved first, so nothing outside the folder can be read.
+  if (!file.startsWith(`${root}${path.sep}`)) {
+    throw new Error('Give a path inside the import folder.');
+  }
+  const info = await stat(file);
+  if (!info.isFile()) throw new Error(`'${relativePath}' is not a file.`);
+  if (info.size > MAX_DATASET_UPLOAD_BYTES) {
+    throw new Error('Import a recording smaller than 2 GB.');
+  }
+  return importDataset(editorToken, {
+    body: Readable.toWeb(createReadStream(file)) as ReadableStream<Uint8Array>,
+    name: path.basename(file),
+    source: 'agent',
+  });
+}
+
 function datasetFor(editorToken: string, datasetId: string, episode?: number): Dataset {
   const dataset = datasetSessions.get(editorToken)?.datasets.get(datasetId);
   if (!dataset) throw new Error('Unknown datasetId. Call list_datasets for the shared dataset.');
@@ -263,12 +303,18 @@ export async function datasetFrames(
 ) {
   const dataset = datasetFor(editorToken, input.datasetId, input.episode);
   const known = new Set(dataset.prepared.cameras.map((camera) => camera.key));
-  const unknown = (input.cameras ?? []).filter((key) => !known.has(key));
+  // list_datasets shows both the feature key and the short name; accept either.
+  const keyFor = (wanted: string) =>
+    known.has(wanted)
+      ? wanted
+      : dataset.prepared.cameras.find((camera) => camera.name === wanted)?.key;
+  const unknown = (input.cameras ?? []).filter((wanted) => !keyFor(wanted));
   if (unknown.length) {
     throw new Error(
       `Unknown camera ${unknown.join(', ')}; the dataset has ${[...known].join(', ')}.`,
     );
   }
+  const keys = (input.cameras ?? []).map((wanted) => keyFor(wanted)!);
   const output = path.join(dataset.directory, 'frames', randomUUID());
   try {
     const result = (await runReader(
@@ -278,7 +324,7 @@ export async function datasetFrames(
         String(input.episode),
         String(input.time),
         output,
-        ...(input.cameras ?? []).flatMap((key) => ['--camera', key]),
+        ...keys.flatMap((key) => ['--camera', key]),
       ],
       READ_TIMEOUT_MS,
     )) as {
@@ -295,10 +341,30 @@ export async function datasetFrames(
         return { ...camera, png: await readFile(file) };
       }),
     );
-    return { episode: result.episode, time: result.time, frameIndex: result.frameIndex, cameras };
+    return {
+      episode: result.episode,
+      time: result.time,
+      frameIndex: result.frameIndex,
+      cameras,
+      // The reader clamps to the last frame; say so instead of returning it silently.
+      ...(input.time - result.time > 0.05
+        ? { note: `Time ${input.time} s is past the end of the episode; this is its last frame.` }
+        : {}),
+    };
   } finally {
     await rm(output, { recursive: true, force: true });
   }
+}
+
+/** The extracted dataset folder, after checking every episode is in it. */
+export function datasetRoot(
+  editorToken: string,
+  datasetId: string,
+  episodes: readonly number[],
+): string {
+  let dataset = datasetFor(editorToken, datasetId);
+  for (const episode of episodes) dataset = datasetFor(editorToken, datasetId, episode);
+  return dataset.prepared.root;
 }
 
 /** The episode's recorded joint states and actions, read once per episode. */

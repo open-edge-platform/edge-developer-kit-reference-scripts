@@ -19,6 +19,8 @@ import {
 import { useRouter } from 'next/navigation';
 import { useEffect, useState } from 'react';
 
+import { McpAppControl } from '@/components/mcp/McpAppControl';
+
 import {
   createProject,
   deleteProject,
@@ -174,6 +176,7 @@ export function ProjectBrowser() {
             <p className="mt-2 text-sm text-muted">Choose a workspace for your scenes.</p>
           </div>
           <div className="flex items-center gap-2">
+            <McpAppControl className="mr-2" />
             <Button variant="primary" onClick={openCreateDialog}>
               <FolderPlus /> Create project
             </Button>

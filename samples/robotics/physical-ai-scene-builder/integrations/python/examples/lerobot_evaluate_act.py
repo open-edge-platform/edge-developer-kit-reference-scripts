@@ -18,6 +18,10 @@ To evaluate without the browser, add --local --scene-bundle SCENE --profile PROF
 ACT predicts 100 actions at a time; by default the script re-plans from the cameras after the first
 10 (--action-steps). --temporal-ensemble 0.01 re-plans at every step instead (slower).
 
+--checkpoint also accepts a package from lerobot_convert_act_to_openvino.py; then the network runs
+as OpenVINO IR (--openvino-device, --openvino-precision) and everything else is unchanged, so the
+two runs compare fairly.
+
     uv run --extra lerobot python lerobot_evaluate_act.py \
         --checkpoint outputs/train/act/checkpoints/last/pretrained_model \
         --episodes 10
@@ -35,6 +39,7 @@ from robotic_studio.evaluation_report import (
     run_policy_evaluation,
 )
 from robotic_studio.lerobot_policy import LeRobotRunner
+from robotic_studio.lerobot_openvino import is_openvino_package
 from robotic_studio.physicalai_openvino import add_action_execution_arguments
 
 # ACT predicts 100 actions (3.3 s) at a time. Re-planning from the cameras every 10 lets it correct a
@@ -47,21 +52,41 @@ def main() -> None:
     parser.add_argument(
         "--checkpoint",
         required=True,
-        help="LeRobot pretrained_model checkpoint directory (config.json + model.safetensors).",
+        help="LeRobot pretrained_model directory, or an OpenVINO package from lerobot_convert_act_to_openvino.py.",
     )
     parser.add_argument("--device", default="auto", help="Torch device, e.g. auto, cpu, cuda.")
+    parser.add_argument("--openvino-device", default="CPU", help="OpenVINO device for a package: CPU, GPU, NPU.")
+    parser.add_argument(
+        "--openvino-precision",
+        default="f32",
+        choices=("f32", "f16", "bf16", "default"),
+        help="Inference precision for a package (f32 matches PyTorch; default lets OpenVINO choose).",
+    )
     add_action_execution_arguments(parser, default_action_steps=ACT_ACTION_STEPS)
     add_evaluation_arguments(parser)
     args = parser.parse_args()
     if args.temporal_ensemble is not None:
         args.action_steps = None  # the two are alternatives; drop the default
 
-    runner = LeRobotRunner(
-        args.checkpoint,
-        device=args.device,
-        action_steps=args.action_steps,
-        temporal_ensemble=args.temporal_ensemble,
-    )
+    if is_openvino_package(args.checkpoint):
+        from robotic_studio.lerobot_openvino import OpenVINOLeRobotRunner
+
+        runner = OpenVINOLeRobotRunner(
+            args.checkpoint,
+            action_steps=args.action_steps,
+            temporal_ensemble=args.temporal_ensemble,
+            openvino_device=args.openvino_device,
+            openvino_precision=args.openvino_precision,
+        )
+        framework = "lerobot-openvino"
+    else:
+        runner = LeRobotRunner(
+            args.checkpoint,
+            device=args.device,
+            action_steps=args.action_steps,
+            temporal_ensemble=args.temporal_ensemble,
+        )
+        framework = "lerobot"
     checkpoint = Path(args.checkpoint).resolve()
     task = None
     with evaluation_environment(args) as environment:
@@ -70,7 +95,7 @@ def main() -> None:
             environment,
             args,
             policy={
-                "framework": "lerobot",
+                "framework": framework,
                 "checkpoint": str(checkpoint),
                 "task": task,
                 **runner.describe_action_execution(),

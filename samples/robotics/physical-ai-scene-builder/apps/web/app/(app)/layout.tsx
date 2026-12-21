@@ -6,6 +6,7 @@ import { Geist, Geist_Mono } from 'next/font/google';
 import type { ReactNode } from 'react';
 
 import { PhysicsProvider } from '@mujoco-studio/mujoco';
+import { McpAppProvider } from '@/components/mcp/McpAppProvider';
 import { Providers } from '@/components/providers';
 import { TeleoperationRuntimeProvider } from '@/components/teleoperation/TeleoperationRuntimeProvider';
 
@@ -25,9 +26,11 @@ export default function AppLayout({ children }: { children: ReactNode }) {
     <html lang="en" className={`${geistSans.variable} ${geistMono.variable} h-full`}>
       <body className="h-full overflow-hidden">
         <Providers>
-          <PhysicsProvider>
-            <TeleoperationRuntimeProvider>{children}</TeleoperationRuntimeProvider>
-          </PhysicsProvider>
+          <McpAppProvider>
+            <PhysicsProvider>
+              <TeleoperationRuntimeProvider>{children}</TeleoperationRuntimeProvider>
+            </PhysicsProvider>
+          </McpAppProvider>
         </Providers>
       </body>
     </html>

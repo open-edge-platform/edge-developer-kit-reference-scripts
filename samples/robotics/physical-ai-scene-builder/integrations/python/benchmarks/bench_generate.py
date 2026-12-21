@@ -310,7 +310,7 @@ def _run_zeromq(args: argparse.Namespace) -> dict[str, Any]:
                 }
                 started = time.perf_counter()
                 for _episode in range(args.episodes):
-                    client.start_recording()
+                    client.start_recording("benchmark")
                     step_started = time.perf_counter()
                     for _frame in range(args.frames):
                         client.step(actuators=targets, physics_steps=physics_steps)

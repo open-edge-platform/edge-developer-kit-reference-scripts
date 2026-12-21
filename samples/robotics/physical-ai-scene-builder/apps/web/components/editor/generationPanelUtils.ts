@@ -86,6 +86,16 @@ export function rangeError(label: string, range: RangeFields): string | null {
   return null;
 }
 
+/** Same as `rangeError`, also bounded to ±90° (the native sampler's tilt limit). */
+export function tiltRangeError(label: string, range: RangeFields): string | null {
+  const error = rangeError(label, range);
+  if (error) return error;
+  const values = [numberValue(range.min), numberValue(range.max)];
+  return values.some((value) => Math.abs(value) > 90)
+    ? `${label} must stay between -90 and 90 degrees.`
+    : null;
+}
+
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }

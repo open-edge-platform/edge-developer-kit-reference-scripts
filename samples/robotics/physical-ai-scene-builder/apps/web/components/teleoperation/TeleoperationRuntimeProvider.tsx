@@ -10,6 +10,7 @@ import type {
   TeleoperationAttachmentDescriptorV1,
   TeleoperationRobotRandomizationV1,
   TeleoperationSourceRandomizationV1,
+  TeleoperationStateCheckStatusV1,
   TeleoperationStateSnapshotV1,
   TeleoperationStreamHeaderV1,
 } from '@mujoco-studio/types';
@@ -28,6 +29,7 @@ import { readJsonBody, requestErrorFromBody } from '@/lib/http/requestError';
 import { URL_CHARS } from '@/lib/http/urlChars';
 import type { TeleoperationBackdropRenderProgress } from '@/lib/teleoperation/backdropRender';
 import type { TeleoperationSessionSummary } from '@/lib/teleoperation/sessionManager';
+import type { StateDeletionResult } from '@/lib/teleoperation/stateDeletion';
 import { teleoperationProfilesMatch } from '@/lib/teleoperation/profile';
 import {
   busySessionMessage,
@@ -54,9 +56,10 @@ export interface TeleoperationSnapshot {
 /** The scene's name for messages, or its ID when it cannot be read. */
 async function sceneName(sceneId: string): Promise<string> {
   try {
-    const response = await fetch(`/api/scenes/${encodeURIComponent(sceneId)}?depth=0`, {
-      cache: 'no-store',
-    });
+    const url = new URL('/api/scenes', window.location.origin);
+    url.pathname += `/${encodeURIComponent(sceneId)}`;
+    url.searchParams.set('depth', '0');
+    const response = await fetch(url, { cache: 'no-store' });
     const body = response.ok ? ((await response.json()) as { name?: unknown }) : null;
     if (typeof body?.name === 'string' && body.name.trim()) return body.name.trim();
   } catch {
@@ -93,10 +96,11 @@ interface TeleoperationRuntimeValue {
     updates: { name?: string; notes?: string },
   ) => Promise<TeleoperationSessionSummary>;
   deleteEpisode: (episodeId: string) => Promise<TeleoperationSessionSummary>;
-  startRecording: () => Promise<void>;
   stopRecording: () => Promise<TeleoperationSessionSummary>;
   saveRecording: () => Promise<TeleoperationSessionSummary>;
   discardRecording: () => Promise<void>;
+  /** Discards the unsaved attempt and restores the selected state; saved episodes stay. */
+  retryRecording: () => Promise<void>;
   appendState: (
     seed: number,
     sourceRandomization: TeleoperationSourceRandomizationV1,
@@ -105,10 +109,25 @@ interface TeleoperationRuntimeValue {
   ) => Promise<TeleoperationStateSnapshotV1>;
   selectState: (stateId: string) => Promise<void>;
   deleteState: (stateId: string) => Promise<TeleoperationSessionSummary>;
+  /** Deletes the given generated scenes, or all of them; kept scenes are reported, not deleted. */
+  deleteStates: (stateIds: readonly string[] | 'all') => Promise<StateDeletionResult>;
+  /**
+   * Checks scenes for the pick-and-place task in the worker's background check process (the live
+   * scene is untouched). Polls until the check ends; `onProgress` receives every status.
+   */
+  checkStates: (
+    stateIds: readonly string[] | 'all',
+    onProgress?: (status: TeleoperationStateCheckStatusV1) => void,
+  ) => Promise<TeleoperationStateCheckStatusV1>;
+  /** Stops the running Check scenes; results so far are kept. */
+  cancelStateCheck: () => Promise<TeleoperationStateCheckStatusV1>;
   restoreSelectedState: (releaseLeaseAfter?: boolean) => Promise<void>;
 }
 
 const TeleoperationRuntimeContext = createContext<TeleoperationRuntimeValue | null>(null);
+
+/** How often a running Check scenes is polled for new results. */
+const STATE_CHECK_POLL_MS = 1_000;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -576,37 +595,40 @@ export function TeleoperationRuntimeProvider({ children }: { children: ReactNode
     }
   }, [closeStream, connectStream, currentLease, releaseLease]);
 
+  const sessionJson = useCallback(async (path: string, init?: RequestInit): Promise<unknown> => {
+    const active = sessionRef.current;
+    if (!active) throw new Error('Start a teleoperation session first.');
+    let url = '';
+    for (const character of `/api/teleoperation/sessions/${encodeURIComponent(active.sessionId)}${path}`) {
+      let allowedCharacter = '';
+      for (const allowed of URL_CHARS) {
+        if (allowed === character) {
+          allowedCharacter = allowed;
+          break;
+        }
+      }
+      if (!allowedCharacter) throw new Error('The teleoperation session request is not supported.');
+      url += allowedCharacter;
+    }
+    const response = await fetch(url, init);
+    const body = await readJsonBody(response);
+    if (!response.ok)
+      throw requestErrorFromBody(
+        body,
+        response.status,
+        'The teleoperation session request failed.',
+      );
+    return body;
+  }, []);
+
   const sessionRequest = useCallback(
     async (path: string, init?: RequestInit): Promise<TeleoperationSessionSummary> => {
-      const active = sessionRef.current;
-      if (!active) throw new Error('Start a teleoperation session first.');
-      let url = '';
-      for (const character of `/api/teleoperation/sessions/${encodeURIComponent(active.sessionId)}${path}`) {
-        let allowedCharacter = '';
-        for (const allowed of URL_CHARS) {
-          if (allowed === character) {
-            allowedCharacter = allowed;
-            break;
-          }
-        }
-        if (!allowedCharacter)
-          throw new Error('The teleoperation session request is not supported.');
-        url += allowedCharacter;
-      }
-      const response = await fetch(url, init);
-      const body = await readJsonBody(response);
-      if (!response.ok)
-        throw requestErrorFromBody(
-          body,
-          response.status,
-          'The teleoperation session request failed.',
-        );
-      const nextSession = body as TeleoperationSessionSummary;
+      const nextSession = (await sessionJson(path, init)) as TeleoperationSessionSummary;
       sessionRef.current = nextSession;
       setSession(nextSession);
       return nextSession;
     },
-    [],
+    [sessionJson],
   );
 
   const refreshSession = useCallback(async (): Promise<TeleoperationSessionSummary | null> => {
@@ -689,10 +711,6 @@ export function TeleoperationRuntimeProvider({ children }: { children: ReactNode
     [applyRemoteSnapshot, currentLease],
   );
 
-  const startRecording = useCallback(async () => {
-    await sessionRequest('/recording', { method: 'POST' });
-  }, [sessionRequest]);
-
   const stopRecording = useCallback(async (): Promise<TeleoperationSessionSummary> => {
     return sessionRequest('/recording', {
       method: 'PATCH',
@@ -716,6 +734,18 @@ export function TeleoperationRuntimeProvider({ children }: { children: ReactNode
       body: JSON.stringify({ action: 'discard' }),
     });
   }, [sessionRequest]);
+
+  const retryRecording = useCallback(async () => {
+    const nextSession = await sessionRequest('/recording', {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ action: 'retry' }),
+    });
+    const state = nextSession.states.find(
+      (candidate) => candidate.stateId === nextSession.activeStateId,
+    );
+    if (state) applyStateSnapshot(state);
+  }, [applyStateSnapshot, sessionRequest]);
 
   const appendState = useCallback(
     async (
@@ -770,6 +800,58 @@ export function TeleoperationRuntimeProvider({ children }: { children: ReactNode
       return nextSession;
     },
     [applyStateSnapshot, sessionRequest],
+  );
+
+  const deleteStates = useCallback(
+    async (stateIds: readonly string[] | 'all'): Promise<StateDeletionResult> => {
+      const previousActive = sessionRef.current?.activeStateId;
+      const body = (await sessionJson('/states', {
+        method: 'DELETE',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(stateIds === 'all' ? { all: true } : { stateIds }),
+      })) as { session: TeleoperationSessionSummary; result: StateDeletionResult };
+      const nextSession = body.session;
+      sessionRef.current = nextSession;
+      setSession(nextSession);
+      if (nextSession.activeStateId !== previousActive) {
+        const state = nextSession.states.find(
+          (candidate) => candidate.stateId === nextSession.activeStateId,
+        );
+        if (state) applyStateSnapshot(state);
+      }
+      return body.result;
+    },
+    [applyStateSnapshot, sessionJson],
+  );
+
+  const checkStates = useCallback(
+    async (
+      stateIds: readonly string[] | 'all',
+      onProgress?: (status: TeleoperationStateCheckStatusV1) => void,
+    ): Promise<TeleoperationStateCheckStatusV1> => {
+      let status = (await sessionJson('/states/check', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(stateIds === 'all' ? { all: true } : { stateIds }),
+      })) as TeleoperationStateCheckStatusV1;
+      onProgress?.(status);
+      while (status.status === 'running') {
+        await new Promise((resolve) => setTimeout(() => resolve(undefined), STATE_CHECK_POLL_MS));
+        const next = (await sessionJson('/states/check')) as TeleoperationStateCheckStatusV1;
+        // Another tab started a new check: this one was replaced.
+        if (next.jobId !== status.jobId) return { ...status, status: 'cancelled' };
+        status = next;
+        onProgress?.(status);
+      }
+      return status;
+    },
+    [sessionJson],
+  );
+
+  const cancelStateCheck = useCallback(
+    async (): Promise<TeleoperationStateCheckStatusV1> =>
+      (await sessionJson('/states/check', { method: 'DELETE' })) as TeleoperationStateCheckStatusV1,
+    [sessionJson],
   );
 
   const restoreSelectedState = useCallback(
@@ -878,19 +960,26 @@ export function TeleoperationRuntimeProvider({ children }: { children: ReactNode
       refreshSession,
       updateEpisode,
       deleteEpisode,
-      startRecording,
       stopRecording,
       saveRecording,
       discardRecording,
+      retryRecording,
       appendState,
       selectState,
       deleteState,
+      deleteStates,
+      checkStates,
+      cancelStateCheck,
       restoreSelectedState,
     }),
     [
       appendState,
+      cancelStateCheck,
+      checkStates,
       deleteState,
+      deleteStates,
       discardRecording,
+      retryRecording,
       droppedMessages,
       endSession,
       setStreamReviewing,
@@ -906,7 +995,6 @@ export function TeleoperationRuntimeProvider({ children }: { children: ReactNode
       updateEpisode,
       deleteEpisode,
       snapshot,
-      startRecording,
       prepareSession,
       startStream,
       status,

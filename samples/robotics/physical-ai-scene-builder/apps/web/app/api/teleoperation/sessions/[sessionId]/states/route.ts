@@ -3,8 +3,10 @@
 
 import {
   appendTeleoperationState,
+  deleteTeleoperationStates,
   TeleoperationSessionError,
 } from '@/lib/teleoperation/sessionManager';
+import { parseStateDeletionRequest } from '@/lib/teleoperation/stateDeletion';
 import {
   type EvaluationValidationIssue,
   type ModelRandomizationRuleV1,
@@ -93,5 +95,28 @@ export async function POST(request: Request, context: RouteContext): Promise<Res
     return Response.json(result.session, { status: 201 });
   } catch (error) {
     return errorResponse(error, 'The randomized state could not be appended.');
+  }
+}
+
+/** Deletes several generated scenes: `{ stateIds: [...] }` or `{ all: true }`. */
+export async function DELETE(request: Request, context: RouteContext): Promise<Response> {
+  try {
+    const { sessionId } = await context.params;
+    let body: unknown;
+    try {
+      body = await request.json();
+    } catch {
+      throw new TeleoperationSessionError('The deletion request must be valid JSON.', 400);
+    }
+    const requested = parseStateDeletionRequest(body);
+    if (!requested) {
+      throw new TeleoperationSessionError(
+        'Send either a non-empty stateIds list or all: true.',
+        400,
+      );
+    }
+    return Response.json(await deleteTeleoperationStates(sessionId, requested));
+  } catch (error) {
+    return errorResponse(error, 'The generated scenes could not be deleted.');
   }
 }

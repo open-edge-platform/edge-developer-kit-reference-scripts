@@ -17,7 +17,7 @@ export async function POST(request: Request) {
   const editorToken = authenticateAgent(bearerToken(request));
   if (!editorToken) {
     return Response.json(
-      { error: 'Enable MCP in the scene editor and use its Bearer token.' },
+      { error: 'Turn MCP on in Scene Builder and use its Bearer token.' },
       { status: 401 },
     );
   }

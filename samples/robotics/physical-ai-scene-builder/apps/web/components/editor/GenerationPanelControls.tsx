@@ -59,8 +59,8 @@ export function RangeTable({ rows, disabled }: { rows: readonly RangeRow[]; disa
   );
 }
 
-const SECTION_IDS = ['randomization', 'episodes'] as const;
-export type GenerateSectionId = (typeof SECTION_IDS)[number];
+export const GENERATE_SECTION_IDS = ['driver', 'scene', 'episodes'] as const;
+export type GenerateSectionId = (typeof GENERATE_SECTION_IDS)[number];
 
 /** A Generate section; same accordion as Simulate, so only one section is open at a time. */
 export function AccordionSection({
@@ -79,7 +79,7 @@ export function AccordionSection({
   return (
     <SharedAccordionSection
       group="generate"
-      ids={SECTION_IDS}
+      ids={GENERATE_SECTION_IDS}
       sectionId={sectionId}
       title={title}
       aside={
@@ -90,25 +90,6 @@ export function AccordionSection({
     >
       {children}
     </SharedAccordionSection>
-  );
-}
-
-export function Feedback({
-  error,
-  message,
-  warning,
-}: {
-  error: string | null;
-  message: string | null;
-  warning?: string | null;
-}) {
-  if (!error && !message && !warning) return null;
-  return (
-    <div className="space-y-1 border-t border-border pt-3 text-[10px] leading-relaxed">
-      {error && <p className="text-danger">{error}</p>}
-      {warning && <p className="text-warning">{warning}</p>}
-      {message && <p className="text-success">{message}</p>}
-    </div>
   );
 }
 

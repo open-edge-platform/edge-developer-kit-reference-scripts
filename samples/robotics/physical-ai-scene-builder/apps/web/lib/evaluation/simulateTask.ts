@@ -183,12 +183,21 @@ export function zoneRules(
       restOnSupport: true,
     });
     const [minYaw, maxYaw] = zone.yawDegrees;
-    if (body.upright && (minYaw !== 0 || maxYaw !== 0)) {
+    const [minRoll, maxRoll] = zone.rollDegrees ?? [0, 0];
+    const [minPitch, maxPitch] = zone.pitchDegrees ?? [0, 0];
+    const tilted = minRoll !== 0 || maxRoll !== 0 || minPitch !== 0 || maxPitch !== 0;
+    const radians = (degrees: number) => (degrees * Math.PI) / 180;
+    if (body.upright && (tilted || minYaw !== 0 || maxYaw !== 0)) {
       rules.push({
         kind: 'free-body-orientation-euler',
         body: body.name,
-        order: 'xyz',
-        range: { x: [0, 0], y: [0, 0], z: [(minYaw * Math.PI) / 180, (maxYaw * Math.PI) / 180] },
+        // 'zyx' composes yaw, then pitch, then roll in the object frame, as Generate does.
+        order: tilted ? 'zyx' : 'xyz',
+        range: {
+          x: [radians(minRoll), radians(maxRoll)],
+          y: [radians(minPitch), radians(maxPitch)],
+          z: [radians(minYaw), radians(maxYaw)],
+        },
       });
     }
   }

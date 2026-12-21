@@ -3,6 +3,7 @@
 
 import { z } from 'zod';
 
+import { appKeyForEditor } from '@/lib/mcp/bridge';
 import { importDataset, removeDataset } from '@/lib/mcp/datasets';
 import { bearerToken, checkMcpOrigin } from '@/lib/mcp/http';
 
@@ -14,7 +15,7 @@ export async function POST(request: Request) {
   if (denied) return denied;
   try {
     return Response.json(
-      await importDataset(bearerToken(request), {
+      await importDataset(appKeyForEditor(bearerToken(request)), {
         body: request.body,
         name: decodeURIComponent(request.headers.get('x-dataset-name') ?? 'dataset.zip'),
         source: 'editor',
@@ -37,7 +38,7 @@ export async function DELETE(request: Request) {
     .safeParse(await request.json().catch(() => null));
   if (!body.success) return Response.json({ error: 'Invalid dataset id.' }, { status: 400 });
   try {
-    await removeDataset(bearerToken(request), body.data.id);
+    await removeDataset(appKeyForEditor(bearerToken(request)), body.data.id);
     return new Response(null, { status: 204 });
   } catch (error) {
     return Response.json(

@@ -7,11 +7,16 @@ import { type ActuatorControlState, usePhysics } from '@mujoco-studio/mujoco';
 import { Button } from '@mujoco-studio/ui';
 import { Pause, Play, RotateCcw } from 'lucide-react';
 
+import { AccordionSection } from './AccordionGroup';
 import { RuntimeValueInput } from './RuntimeValueInput';
 
 const SPEEDS = [0.1, 0.25, 0.5, 1, 2] as const;
 // MuJoCo's viewer uses the same fallback range for actuators without ctrlrange.
 const UNLIMITED_CONTROL_RANGE = [-1, 1] as const;
+
+// Playback and Actuators are used together, so each is its own group and both can be open.
+const PLAYBACK_IDS = ['playback'] as const;
+const ACTUATOR_IDS = ['actuators'] as const;
 
 export function SimulationPanel() {
   const {
@@ -35,86 +40,95 @@ export function SimulationPanel() {
 
   return (
     <div className="min-h-0 flex-1 overflow-y-auto">
-      <section aria-label="Playback" className="space-y-3 border-b border-border px-3 py-3">
-        <div className="flex items-center justify-between gap-2">
-          <h3 className="text-[10px] font-medium uppercase tracking-[0.14em] text-muted">
-            Playback
-          </h3>
-          <span
-            className="font-mono text-[10px] tabular-nums text-muted-foreground"
-            aria-label="Simulation time"
-          >
-            {stats.time.toFixed(3)} s
-          </span>
-        </div>
-        <div className="grid grid-cols-2 gap-2">
-          <Button
-            size="sm"
-            variant={running ? 'outline' : 'primary'}
-            disabled={locked}
-            onClick={running ? pause : play}
-          >
-            {running ? <Pause /> : <Play />}
-            {running ? 'Pause' : 'Play'}
-          </Button>
-          <Button
-            size="sm"
-            aria-label="Reset simulation"
-            disabled={locked}
-            onClick={reset}
-            title="Return to the reset pose and clear controls"
-          >
-            <RotateCcw />
-            Reset
-          </Button>
-        </div>
-        <label className="flex items-center justify-between gap-2 text-[10px] text-muted">
-          <span>Speed</span>
-          <select
-            aria-label="Simulation speed"
-            className="h-7 border border-border bg-background px-2 text-[10px] text-foreground"
-            disabled={locked}
-            onChange={(event) => setSpeed(Number(event.target.value))}
-            value={speed}
-          >
-            {SPEEDS.map((value) => (
-              <option key={value} value={value}>
-                {value}x
-              </option>
-            ))}
-          </select>
-        </label>
-        {simulation && !hasJoints && actuators.length === 0 && (
-          <p className="text-[10px] leading-relaxed text-muted">
-            This scene has no hinge or slide joints and no actuators.
-          </p>
-        )}
-      </section>
+      <AccordionSection
+        group="simulation-playback"
+        ids={PLAYBACK_IDS}
+        sectionId="playback"
+        title="Playback"
+      >
+        <section aria-label="Playback" className="space-y-3 px-3 pb-3">
+          <div className="flex items-center justify-between gap-2 text-[10px] text-muted">
+            <span>Time</span>
+            <span
+              className="font-mono tabular-nums text-muted-foreground"
+              aria-label="Simulation time"
+            >
+              {stats.time.toFixed(3)} s
+            </span>
+          </div>
+          <div className="grid grid-cols-2 gap-2">
+            <Button
+              size="sm"
+              variant={running ? 'outline' : 'primary'}
+              disabled={locked}
+              onClick={running ? pause : play}
+            >
+              {running ? <Pause /> : <Play />}
+              {running ? 'Pause' : 'Play'}
+            </Button>
+            <Button
+              size="sm"
+              aria-label="Reset simulation"
+              disabled={locked}
+              onClick={reset}
+              title="Return to the reset pose and clear controls"
+            >
+              <RotateCcw />
+              Reset
+            </Button>
+          </div>
+          <label className="flex items-center justify-between gap-2 text-[10px] text-muted">
+            <span>Speed</span>
+            <select
+              aria-label="Simulation speed"
+              className="h-7 border border-border bg-background px-2 text-[10px] text-foreground"
+              disabled={locked}
+              onChange={(event) => setSpeed(Number(event.target.value))}
+              value={speed}
+            >
+              {SPEEDS.map((value) => (
+                <option key={value} value={value}>
+                  {value}x
+                </option>
+              ))}
+            </select>
+          </label>
+          {simulation && !hasJoints && actuators.length === 0 && (
+            <p className="text-[10px] leading-relaxed text-muted">
+              This scene has no hinge or slide joints and no actuators.
+            </p>
+          )}
+        </section>
+      </AccordionSection>
 
       {actuators.length > 0 && (
-        <section aria-label="Actuators" className="border-b border-border px-3 py-3">
-          <div className="flex items-center justify-between gap-2">
-            <h3 className="text-[10px] font-medium uppercase tracking-[0.14em] text-muted">
-              Actuators
-            </h3>
+        <AccordionSection
+          group="simulation-actuators"
+          ids={ACTUATOR_IDS}
+          sectionId="actuators"
+          title="Actuators"
+          aside={
             <span className="text-[10px] tabular-nums text-muted-foreground">
               {actuators.length} actuators
             </span>
-          </div>
-          <p className="mt-1 text-[10px] leading-relaxed text-muted">
-            Control inputs act while the simulation plays. Reset sets them to zero.
-          </p>
-          <div className="mt-3 space-y-2.5">
-            {actuators.map((actuator) => (
-              <ActuatorSlider
-                key={actuator.index}
-                actuator={actuator}
-                disabled={locked}
-                onChange={(value) => setActuatorControl(actuator.index, value)}
-              />
-            ))}
-          </div>
-        </section>
+          }
+        >
+          <section aria-label="Actuators" className="px-3 pb-3">
+            <p className="text-[10px] leading-relaxed text-muted">
+              Control inputs act while the simulation plays. Reset sets them to zero.
+            </p>
+            <div className="mt-3 space-y-2.5">
+              {actuators.map((actuator) => (
+                <ActuatorSlider
+                  key={actuator.index}
+                  actuator={actuator}
+                  disabled={locked}
+                  onChange={(value) => setActuatorControl(actuator.index, value)}
+                />
+              ))}
+            </div>
+          </section>
+        </AccordionSection>
       )}
     </div>
   );
