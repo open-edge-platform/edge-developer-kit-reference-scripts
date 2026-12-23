@@ -494,10 +494,19 @@ build_app() {
 # The SYCL mesh/bake kernels move the TRELLIS.2 postprocess onto the Intel GPU; check_oneapi has already
 # confirmed the toolchain, so a build failure stops setup.
 build_gpu_postprocess() {
-  local build_dir="$CUMESH_PROJECT/build"
+  local build_dir="$CUMESH_PROJECT/build" gcc_dir stamp build_id
 
-  export CXX=/opt/intel/oneapi/compiler/2026.2/bin/icpx
-  export CXXFLAGS="--gcc-install-dir=/usr/lib/gcc/x86_64-linux-gnu/15"
+  # icpx defaults to the newest GCC directory, even one without C++ headers; use the g++ version instead.
+  gcc_dir="$(dirname -- "$(g++ -print-libgcc-file-name)")"
+  export CXXFLAGS="${CXXFLAGS:-} --gcc-install-dir=$gcc_dir"
+
+  # Reuse the last successful build while its sources, compilers, and flags are unchanged.
+  stamp="$build_dir/.build-id"
+  build_id="$(git hash-object "$CUMESH_PATCH"; icpx --version 2>/dev/null; command -v icpx ocloc; echo "$CXXFLAGS")"
+  if [[ -f "$build_dir/libcumesh_sycl.so" && -f "$stamp" && "$(<"$stamp")" == "$build_id" ]]; then
+    step 'Using the existing SYCL GPU postprocess backend.'
+    return
+  fi
 
   # Cleanup build folder if existed
   if [[ -d "$build_dir" ]]; then
@@ -510,6 +519,7 @@ build_gpu_postprocess() {
     && cmake --build "$build_dir" --target cumesh_sycl --parallel; }; then
     fail 'Could not build the SYCL GPU postprocess backend; see the build output above.'
   fi
+  printf '%s\n' "$build_id" > "$stamp"
   step 'SYCL GPU postprocess backend built.'
 }
 

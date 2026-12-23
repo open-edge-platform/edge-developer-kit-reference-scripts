@@ -76,7 +76,9 @@ function load(): McpAppSettings {
   const file = settingsFile();
   if (file) {
     try {
-      const parsed = settingsSchema.safeParse(JSON.parse(readFileSync(file, 'utf8')));
+      const parsed = settingsSchema.safeParse(
+        JSON.parse(readFileSync(/* turbopackIgnore: true */ file, 'utf8')),
+      );
       if (parsed.success) {
         const { knownTools, ...settings } = parsed.data;
         const exposedTools = withNewTools(settings.exposedTools, knownTools);
