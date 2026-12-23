@@ -47,13 +47,13 @@ container. Work from evidence: check, try, read failure reasons, then change the
 3. **Try one attempt** and read the outcome:
 
    ```sh
-   uv run --locked --extra teleoperation python so101/pick_and_place.py --verbose
+   uv run --locked --extra teleoperation python so101/pick_and_place.py --task-prompt "<instruction>" --verbose
    ```
 
 4. **Run the batch with a report**:
 
    ```sh
-   uv run --locked --extra teleoperation python so101/generate_dataset.py --report report.json
+   uv run --locked --extra teleoperation python so101/generate_dataset.py --task-prompt "<instruction>" --report report.json
    ```
 
    Aim for most states to succeed. Group failures by `reason` in `report.json` before acting.

@@ -846,7 +846,7 @@ export function insertMeshAsset(
   return { xml: serialize(document), bodyName };
 }
 
-function quaternionForDirection(
+export function quaternionForDirection(
   position: readonly [number, number, number],
   target: readonly [number, number, number],
 ): readonly [number, number, number, number] {
@@ -1636,18 +1636,17 @@ export function insertTable(
 ): PrimitiveObjectInsertionResult | null {
   const [width, depth, height] = placement.dimensions;
   const { topThickness, legWidth } = placement;
-  if (
-    !hasFiniteValues(placement.dimensions) ||
-    placement.dimensions.some((value) => value <= 0) ||
-    !Number.isFinite(topThickness) ||
-    topThickness <= 0 ||
-    topThickness >= height ||
-    !Number.isFinite(legWidth) ||
-    legWidth <= 0 ||
-    legWidth * 2 >= Math.min(width, depth)
-  ) {
+  if (!hasFiniteValues(placement.dimensions) || placement.dimensions.some((value) => value <= 0)) {
+    throw new Error('Table width, depth, and height must be positive.');
+  }
+  if (!Number.isFinite(topThickness) || topThickness <= 0 || topThickness >= height) {
     throw new Error(
-      'Table dimensions must be positive; topThickness must be less than height and two leg widths must fit within both width and depth.',
+      `topThickness (${topThickness} m) must be positive and less than the table height (${height} m).`,
+    );
+  }
+  if (!Number.isFinite(legWidth) || legWidth <= 0 || legWidth * 2 >= Math.min(width, depth)) {
+    throw new Error(
+      `Two legs of legWidth ${legWidth} m must fit within the table width (${width} m) and depth (${depth} m).`,
     );
   }
   const inserted = insertPrimitiveObject(xml, {
@@ -2242,7 +2241,11 @@ export function applyMaterialToNode(
   return serialize(document);
 }
 
-export function duplicateNode(xml: string, node: SceneNode): string | null {
+export function duplicateNode(
+  xml: string,
+  node: SceneNode,
+  offset: readonly [number, number, number] = [0, 0, 0],
+): string | null {
   if (isSplatBackdropNode(node)) return null;
   const document = parse(xml);
   const element = document ? elementFor(document, node) : null;
@@ -2265,6 +2268,13 @@ export function duplicateNode(xml: string, node: SceneNode): string | null {
   for (const namedElement of [clone, ...clone.querySelectorAll('[name]')]) {
     const name = namedElement.getAttribute('name');
     if (name) namedElement.setAttribute('name', copyName(name));
+  }
+  if (offset.some((value) => value !== 0)) {
+    const position = (clone.getAttribute('pos') ?? '0 0 0').trim().split(/\s+/).map(Number);
+    clone.setAttribute(
+      'pos',
+      numberList([0, 1, 2].map((axis) => (position[axis] || 0) + offset[axis])),
+    );
   }
   element.parentElement?.insertBefore(clone, element.nextSibling);
   return serialize(document);

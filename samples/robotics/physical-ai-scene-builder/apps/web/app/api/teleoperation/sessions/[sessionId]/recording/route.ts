@@ -1,8 +1,11 @@
 // Copyright (C) 2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 
+import { TELEOPERATION_MAX_TASK_CHARS } from '@mujoco-studio/types';
+
 import {
   discardTeleoperationRecording,
+  retryTeleoperationRecording,
   saveTeleoperationRecording,
   startTeleoperationRecording,
   stopTeleoperationRecording,
@@ -24,10 +27,33 @@ function errorResponse(error: unknown, fallback: string): Response {
   );
 }
 
-export async function POST(_request: Request, context: RouteContext): Promise<Response> {
+/** The required `{ task }` text: the instruction saved with the recording. */
+async function taskFrom(request: Request): Promise<string> {
+  const text = await request.text();
+  let body: unknown;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    throw new TeleoperationSessionError('Send { "task": text } as JSON to start a recording.', 400);
+  }
+  const task = body && typeof body === 'object' ? (body as { task?: unknown }).task : undefined;
+  if (typeof task !== 'string' || !task.trim()) {
+    throw new TeleoperationSessionError('A task prompt is required to start a recording.', 400);
+  }
+  if (task.length > TELEOPERATION_MAX_TASK_CHARS) {
+    throw new TeleoperationSessionError(
+      `The task prompt is longer than ${TELEOPERATION_MAX_TASK_CHARS} characters.`,
+      400,
+    );
+  }
+  return task;
+}
+
+export async function POST(request: Request, context: RouteContext): Promise<Response> {
   try {
     const { sessionId } = await context.params;
-    return Response.json(await startTeleoperationRecording(sessionId));
+    const task = await taskFrom(request);
+    return Response.json(await startTeleoperationRecording(sessionId, task));
   } catch (error) {
     return errorResponse(error, 'The teleoperation recording could not be started.');
   }
@@ -42,25 +68,17 @@ export async function PATCH(request: Request, context: RouteContext): Promise<Re
     } catch {
       throw new TeleoperationSessionError('Recording action must be valid JSON.', 400);
     }
-    if (
-      !body ||
-      typeof body !== 'object' ||
-      Array.isArray(body) ||
-      ((body as { action?: unknown }).action !== 'stop' &&
-        (body as { action?: unknown }).action !== 'save' &&
-        (body as { action?: unknown }).action !== 'discard')
-    ) {
-      throw new TeleoperationSessionError(
-        "Recording action must be 'stop', 'save', or 'discard'.",
-        400,
-      );
-    }
-    return Response.json(
-      (body as { action: 'stop' | 'discard' }).action === 'stop'
-        ? await stopTeleoperationRecording(sessionId)
-        : (body as { action: 'stop' | 'save' | 'discard' }).action === 'save'
-          ? await saveTeleoperationRecording(sessionId)
-          : await discardTeleoperationRecording(sessionId),
+    const action =
+      body && typeof body === 'object' && !Array.isArray(body)
+        ? (body as { action?: unknown }).action
+        : undefined;
+    if (action === 'stop') return Response.json(await stopTeleoperationRecording(sessionId));
+    if (action === 'save') return Response.json(await saveTeleoperationRecording(sessionId));
+    if (action === 'discard') return Response.json(await discardTeleoperationRecording(sessionId));
+    if (action === 'retry') return Response.json(await retryTeleoperationRecording(sessionId));
+    throw new TeleoperationSessionError(
+      "Recording action must be 'stop', 'save', 'discard', or 'retry'.",
+      400,
     );
   } catch (error) {
     return errorResponse(error, 'The teleoperation recording could not be updated.');

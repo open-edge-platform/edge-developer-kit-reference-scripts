@@ -8,11 +8,17 @@ import path from 'node:path';
 import { dataPath } from '@mujoco-studio/payload/storage';
 
 import { Obj2MjcfError, runObj2Mjcf } from '@/lib/process/obj2mjcf';
+import {
+  classifyTrellisFailure,
+  imageTo3dFailureMessage,
+  parseTrellisErrorBody,
+  type TrellisOutcome,
+} from '@/lib/process/imageTo3dFailure';
 import { saveObjectModelAsset } from '@/lib/process/objectModelAsset';
 import { resolveGlb2ObjRunner } from '@/lib/process/pythonWorkerProcess';
 import { runOneShotProcess } from '@/lib/process/runOneShotProcess';
 import { requestTrellis } from '@/lib/process/trellisRequest';
-import { trellisApiUrl } from '@/lib/process/trellisService';
+import { refreshTrellisServiceState, trellisApiUrl } from '@/lib/process/trellisService';
 import {
   IMAGE_TO_3D_DEFAULT_FACES,
   objectModelAssetName,
@@ -39,16 +45,21 @@ async function assetDirectory(id: string): Promise<string> {
   return directory;
 }
 
-/** FastAPI errors are `{"detail": "..."}`; fall back to the raw body for anything else. */
-async function trellisErrorDetail(response: Response): Promise<string> {
-  const text = await response.text();
+/** FastAPI errors are `{"detail": ...}`; fall back to the raw body for anything else. */
+async function trellisErrorDetail(response: Response): Promise<{ detail: string; code?: string }> {
+  return parseTrellisErrorBody(await response.text(), response.statusText || 'unknown error');
+}
+
+async function trellisServiceSnapshot(): Promise<{
+  status: 'stopped' | 'starting' | 'running' | 'error';
+  healthy: boolean;
+}> {
   try {
-    const parsed = JSON.parse(text) as { detail?: unknown };
-    if (typeof parsed.detail === 'string') return parsed.detail;
+    const state = await refreshTrellisServiceState();
+    return { status: state.status, healthy: state.status === 'running' };
   } catch {
-    // Not JSON; fall through to the raw text.
+    return { status: 'error', healthy: false };
   }
-  return text || response.statusText || 'unknown error';
 }
 
 export interface ImageTo3dResult {
@@ -90,6 +101,30 @@ export async function runImageTo3d({
     trellisForm.append('image', imageFile, imageFile.name || 'image');
     const abort = new AbortController();
     const timeout = setTimeout(() => abort.abort(), timeoutMs);
+    const startedAt = Date.now();
+    const fail = async (outcome: TrellisOutcome, detail?: string): Promise<never> => {
+      const service = await trellisServiceSnapshot();
+      const { code, status } = classifyTrellisFailure(
+        outcome.kind === 'deadline' ? { ...outcome, serviceHealthy: service.healthy } : outcome,
+        service.status,
+      );
+      const elapsedMs = Date.now() - startedAt;
+      console.error(
+        `[image-to-3d ${assetId}] ${code} after ${elapsedMs} ms (service ${service.status})`,
+      );
+      send({ type: 'log', line: `Job ${assetId}: ${code} (service ${service.status}).` });
+      throw new Obj2MjcfError(
+        imageTo3dFailureMessage({
+          code,
+          detail,
+          stage: 'generating the 3D model with TRELLIS.2',
+          elapsedMs,
+          timeoutMs,
+          jobId: assetId,
+        }),
+        status,
+      );
+    };
     let trellisResponse: Response;
     try {
       trellisResponse = await requestTrellis(
@@ -98,21 +133,15 @@ export async function runImageTo3d({
         AbortSignal.any([signal, abort.signal]),
       );
       if (!trellisResponse.ok) {
-        throw new Obj2MjcfError(
-          `TRELLIS.2 could not generate a 3D model: ${await trellisErrorDetail(trellisResponse)}`,
-          422,
-        );
+        const { detail, code } = await trellisErrorDetail(trellisResponse);
+        await fail({ kind: 'http', status: trellisResponse.status, detail, code }, detail);
       }
       await writeFile(glbPath, new Uint8Array(await trellisResponse.arrayBuffer()));
     } catch (error) {
       if (error instanceof Obj2MjcfError || signal.aborted) throw error;
-      if (abort.signal.aborted) {
-        throw new Obj2MjcfError('TRELLIS.2 took too long to generate a 3D model. Try again.', 504);
-      }
-      throw new Obj2MjcfError(
-        `TRELLIS.2 request failed at ${trellisApiUrl()}: ${error instanceof Error ? error.message : String(error)}`,
-        502,
-      );
+      if (abort.signal.aborted) await fail({ kind: 'deadline', serviceHealthy: false });
+      const message = error instanceof Error ? error.message : String(error);
+      await fail({ kind: 'network', message }, message);
     } finally {
       clearTimeout(timeout);
     }

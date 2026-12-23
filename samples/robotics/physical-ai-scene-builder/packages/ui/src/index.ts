@@ -7,5 +7,6 @@ export * from './components/dialog';
 export * from './components/dropdown-menu';
 export * from './components/notice-dialog';
 export * from './components/panel';
+export * from './components/toast';
 export * from './lib/utils';
 export * from './lib/clipboard';

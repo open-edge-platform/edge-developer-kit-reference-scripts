@@ -34,10 +34,12 @@ import {
   type SplatCleanup,
 } from '@/lib/editor/splatCleanup';
 import { applySceneOperations } from '@/lib/mcp/editorOperations';
-import type { EditorCommand, RenderCameraResult } from '@/lib/mcp/contracts';
-import { homePoseFromRecording } from '@/lib/mcp/homePose';
+import { applyCalibration } from '@/lib/mcp/calibration';
+import type { EditorCommand, RenderCameraInput, RenderCameraResult } from '@/lib/mcp/contracts';
+import { homePoseFromRecording, resolveRecordedJoints } from '@/lib/mcp/homePose';
 import { FREE_VIEW_SIZE, renderSize, resolveRenderTarget } from '@/lib/mcp/renderCamera';
-import { checkScene, objectOverlaps } from '@/lib/mcp/sceneCheck';
+import { captureState, restoreState, runRollout, type JointPath } from '@/lib/mcp/rollout';
+import { checkScene, describeRobots, objectOverlaps } from '@/lib/mcp/sceneCheck';
 import { detectTables, robotBases, type TableProposal } from '@/lib/mcp/tableDetection';
 import { OBJECT_CATEGORIES } from '@/lib/mcp/objectCategories';
 import {
@@ -51,7 +53,7 @@ import { AssetBrowserPanel, type SceneAsset, type SceneAssetArtifact } from './A
 import { AssetPreview, type PreviewableAsset } from './AssetPreview';
 import { MjcfPanel } from './MjcfPanel';
 import { RobotBrowserPanel } from './RobotBrowserPanel';
-import { SplatBrowserPanel } from './SplatBrowserPanel';
+import { SplatBrowserPanel, splatFileProblemOf, type SplatUploadState } from './SplatBrowserPanel';
 import { RevisionPanel } from './RevisionPanel';
 import { SceneTree } from './SceneTree';
 import { CompactToolbar, type WorkspaceMode } from './CompactToolbar';
@@ -143,6 +145,7 @@ import {
   listRobotMeshReferences,
   listRobots,
   updateScene,
+  updateSceneName,
   uploadRuntimeAsset,
   uploadSplatAsset,
   type SceneAsset as PersistedSceneAsset,
@@ -160,6 +163,7 @@ import { assertObjectSceneBudget } from '@/lib/editor/objectBudget';
 import { getAsset, objectModelConversion, queryAssets } from '@/lib/scenes/assetsApi';
 import { randomUuid } from '@/lib/randomUuid';
 import { sha256Hex } from '@/lib/scenes/sha256';
+import { convertUsdzSplat, isUsdzFile } from '@/lib/scenes/usdzSplatApi';
 import { downloadSceneArchive, downloadSceneXml, xmlFilename } from '@/lib/scenes/sceneArchive';
 import {
   exportScenePackage,
@@ -169,7 +173,11 @@ import {
   scenePackageFilename,
 } from '@/lib/scenes/scenePackage';
 import { noticeFromError } from '@/lib/notices';
-import { recordSceneRevision, type SceneRevision } from '@/lib/scenes/revisions';
+import {
+  listSceneRevisions,
+  recordSceneRevision,
+  type SceneRevision,
+} from '@/lib/scenes/revisions';
 import type { RobotSummary } from '@/lib/scenes/api';
 import { obj2mjcfFileUrl, type Obj2MjcfConversion } from '@/lib/scenes/obj2mjcfApi';
 import { URL_CHARS } from '@/lib/http/urlChars';
@@ -196,6 +204,9 @@ import { canScaleNode } from '@/lib/editor/viewportGeometry';
 import { useEditorStore, type SplatAssetRef, type SplatFileState } from '@/lib/store/editorStore';
 
 const AUTOSAVE_INTERVAL_MS = 30_000;
+/** The browser MuJoCo WASM heap cannot grow past this. */
+const MUJOCO_HEAP_LIMIT_BYTES = 2 * 1024 ** 3;
+const MUJOCO_HEAP_WARNING_BYTES = 0.8 * MUJOCO_HEAP_LIMIT_BYTES;
 /** Runtime path of a splat that has not been uploaded yet. */
 const LOCAL_SPLAT_PATH = 'splats/local/backdrop.ply';
 /** `LOCAL_SPLAT_PATH` with the extension of the splat's actual format (PLY or SPZ). */
@@ -261,6 +272,15 @@ function removedCount(points: readonly SplatPoint[], calibration: SplatCalibrati
       calibrationRotation(calibration),
     )?.size ?? 0
   );
+}
+
+/** Names of the scene nodes get_scene lists, read from MJCF so MCP writes can report what changed. */
+function mcpNodeNames(xml: string): Set<string> {
+  const names = new Set<string>();
+  for (const match of xml.matchAll(/<(?:body|geom|camera|light|site)\b[^>]*?\sname="([^"]+)"/g)) {
+    names.add(match[1]);
+  }
+  return names;
 }
 
 /** World rotation `[w, x, y, z]` of the loaded backdrop body (a worldbody child), or null. */
@@ -484,7 +504,12 @@ export function EditorShell({
   const [previewCameraId, setPreviewCameraId] = useState<string | null>(null);
   // Off-screen renders for MCP render_camera; one at a time, like every MCP command.
   const [cameraCapture, setCameraCapture] = useState<CameraCaptureRequest | null>(null);
+  const [cameraCaptureStarted, setCameraCaptureStarted] = useState(false);
   const cameraCaptureWaiters = useRef(new Map<string, (result: CameraCaptureResult) => void>());
+  /** Named save points the agent made with the snapshot tool (in memory, this tab only). */
+  const mcpSnapshotsRef = useRef(
+    new Map<string, { xml: string; homePose: Record<string, number>; savedAt: string }>(),
+  );
   const [previewAsset, setPreviewAsset] = useState<PreviewableAsset | null>(null);
   const [episodeCameraHost, setEpisodeCameraHost] = useState<HTMLDivElement | null>(null);
   const [episodeStatsHost, setEpisodeStatsHost] = useState<HTMLDivElement | null>(null);
@@ -526,6 +551,12 @@ export function EditorShell({
   } | null>(null);
   // Outcome of the last Add table or Match height (instructions, and which objects moved).
   const [tableNote, setTableNote] = useState<string | null>(null);
+  // Lives here, not in the Splat tab, so switching tabs does not drop a running USDZ conversion.
+  const [splatUpload, setSplatUpload] = useState<SplatUploadState>({
+    converting: false,
+    note: null,
+    error: null,
+  });
   // A splat uploaded by a save that then failed, reused when the save is retried. The asset saved
   // with the scene lives in the editor store (`splatAsset`).
   const uploadedSplatRef = useRef<UploadedSplat | null>(null);
@@ -588,10 +619,8 @@ export function EditorShell({
     },
     [editingId, pause, teleoperationRecording, teleoperationStreaming, workspaceMode],
   );
-  const randomizationOpen = useEditorStore(
-    (state) => state.expanded['generate:randomization'] ?? false,
-  );
-  // The zone editor shows while Generate's Randomization section is open, for the same object the
+  const randomizationOpen = useEditorStore((state) => state.expanded['generate:scene'] ?? false);
+  // The zone editor shows while Generate's Scene section is open, for the same object the
   // panel randomizes (its pick, or the default the panel falls back to).
   const generationZone = useMemo((): GenerationZoneTarget | null => {
     if (workspaceMode !== 'generate' || !randomizationOpen || status !== 'ready') return null;
@@ -1449,19 +1478,11 @@ export function EditorShell({
     return () => window.clearInterval(interval);
   }, [projectId]);
 
-  const restoreRevision = useCallback(
-    (revision: SceneRevision) => {
-      if (
-        documentDirty &&
-        !window.confirm('Discard current changes and restore this local revision?')
-      ) {
-        return;
-      }
-      if (!applyCompiledXml(revision.xml, revision.name, 'replace')) {
-        setSaveError('MuJoCo rejected this local revision.');
-        return;
-      }
-      markUnsaved();
+  /** Applies a local revision; an agent restore is one undo entry instead of a fresh document. */
+  const applyRevision = useCallback(
+    (revision: SceneRevision, mode: 'replace' | 'incremental'): boolean => {
+      if (!applyCompiledXml(revision.xml, revision.name, mode)) return false;
+      if (mode === 'replace') markUnsaved();
       // The revision's heightfield and body pose were derived with its own calibration: restore
       // that calibration and origin with them when the same scan is loaded, so the rendered splat
       // and its heightfield agree.
@@ -1477,12 +1498,12 @@ export function EditorShell({
         const restoredPose = { ...revision.homePose.jointPositions };
         setResetPose(restoredPose);
         setHomePose(restoredPose);
-        setSavedHomePose(restoredPose);
+        if (mode === 'replace') setSavedHomePose(restoredPose);
         setHomePoseStatus(null);
       } else {
         clearResetPose();
         setHomePose(null);
-        setSavedHomePose(null);
+        if (mode === 'replace') setSavedHomePose(null);
         setHomePoseStatus(null);
       }
       resetTextureState(
@@ -1491,19 +1512,35 @@ export function EditorShell({
         initialAssets ?? [],
       );
       setSceneName(revision.name);
-      setSaveError(null);
-      setRightPanel('inspector');
+      return true;
     },
     [
       applyCompiledXml,
       clearResetPose,
-      documentDirty,
       initialAssets,
       markUnsaved,
       resetTextureState,
       setResetPose,
       setSplatBackdrop,
     ],
+  );
+
+  const restoreRevision = useCallback(
+    (revision: SceneRevision) => {
+      if (
+        documentDirty &&
+        !window.confirm('Discard current changes and restore this local revision?')
+      ) {
+        return;
+      }
+      if (!applyRevision(revision, 'replace')) {
+        setSaveError('MuJoCo rejected this local revision.');
+        return;
+      }
+      setSaveError(null);
+      setRightPanel('inspector');
+    },
+    [applyRevision, documentDirty],
   );
 
   const showFailure = useCallback(
@@ -1779,6 +1816,44 @@ export function EditorShell({
       });
     },
     [replaceSplatFile, runtimeSceneKey, setSplatSrc],
+  );
+
+  const handleSplatFileChosen = useCallback(
+    async (file: File) => {
+      if (splatUpload.converting) return;
+      setSplatUpload({ converting: false, note: null, error: null });
+      if (!isUsdzFile(file)) {
+        const problem = await splatFileProblemOf(file);
+        setSplatUpload({ converting: false, note: null, error: problem });
+        if (!problem) await handleSplatFileSelected(file);
+        return;
+      }
+      setSplatUpload({ converting: true, note: null, error: null });
+      try {
+        const { file: ply, info } = await convertUsdzSplat(file);
+        const problem = await splatFileProblemOf(ply);
+        if (problem) {
+          setSplatUpload({ converting: false, note: null, error: problem });
+          return;
+        }
+        await handleSplatFileSelected(ply);
+        setSplatUpload({
+          converting: false,
+          note: [
+            `Converted ${info.gaussians.toLocaleString('en-US')} Gaussians from USDZ.`,
+            ...info.warnings,
+          ].join(' '),
+          error: null,
+        });
+      } catch (error) {
+        setSplatUpload({
+          converting: false,
+          note: null,
+          error: error instanceof Error ? error.message : 'The USDZ could not be converted.',
+        });
+      }
+    },
+    [handleSplatFileSelected, splatUpload.converting],
   );
 
   const handleSplatStatusChange = useCallback(
@@ -2953,6 +3028,10 @@ export function EditorShell({
                 ? 'Stop external streaming before agent editing.'
                 : null;
   const mcpGuardRef = useRef<string | null>(mcpBlockedReason);
+  const mcpScene = useMemo(
+    () => (projectId && activeSceneId ? { projectId, sceneId: activeSceneId } : null),
+    [projectId, activeSceneId],
+  );
   const mcpDocumentSnapshot = JSON.stringify({
     xml,
     sceneName,
@@ -2961,10 +3040,54 @@ export function EditorShell({
     splatCalibration,
   });
   const mcpDocumentRef = useRef(mcpDocumentSnapshot);
+  const mcpCommitWaitersRef = useRef<(() => void)[]>([]);
   useEffect(() => {
     mcpGuardRef.current = mcpBlockedReason;
     mcpDocumentRef.current = mcpDocumentSnapshot;
+    for (const resolve of mcpCommitWaitersRef.current.splice(0)) resolve();
   }, [mcpBlockedReason, mcpDocumentSnapshot]);
+
+  const runMcpCommand = async (command: EditorCommand, assertConnected: () => void) => {
+    const beforeXml = useEditorStore.getState().xml;
+    const beforeDocument = mcpDocumentRef.current;
+    const result = await handleMcpCommand(command, assertConnected);
+    const write = result as {
+      compiled?: unknown;
+      saved?: unknown;
+      undone?: unknown;
+      redone?: unknown;
+    };
+    if (!write || write.compiled !== true || write.saved !== false) return result;
+    if (write.undone !== 0 && write.redone !== 0 && mcpDocumentRef.current === beforeDocument) {
+      // Edits land in React state; wait for the commit so the revision matches get_scene.
+      await new Promise<void>((resolve) => {
+        mcpCommitWaitersRef.current.push(resolve);
+        setTimeout(() => resolve(), 1000);
+      });
+    }
+    const before = mcpNodeNames(beforeXml);
+    const after = mcpNodeNames(useEditorStore.getState().xml);
+    const created = [...after].filter((name) => !before.has(name));
+    const removed = [...before].filter((name) => !after.has(name));
+    const simulation = getSimulation();
+    if (!simulation) {
+      throw new Error(
+        `The edit left no compiled scene${getLastLoadError() ? ` (${getLastLoadError()})` : ''}. The browser MuJoCo memory may be full: call undo, then ask the user to reload the tab to free memory.`,
+      );
+    }
+    const heap = simulation.memoryInfo()?.heapBytes ?? null;
+    return {
+      ...result,
+      revision: await sha256Hex(new TextEncoder().encode(mcpDocumentRef.current)),
+      ...(created.length ? { created } : {}),
+      ...(removed.length ? { removed } : {}),
+      ...(heap !== null && heap > MUJOCO_HEAP_WARNING_BYTES
+        ? {
+            warning: `The browser MuJoCo heap is at ${(heap / 1024 ** 3).toFixed(2)} of ${MUJOCO_HEAP_LIMIT_BYTES / 1024 ** 3} GB; another large robot or mesh may not fit. Save, then ask the user to reload the tab to free memory.`,
+          }
+        : {}),
+    };
+  };
 
   const handleMcpCommand = async (command: EditorCommand, assertConnected: () => void) => {
     const baseXml = useEditorStore.getState().xml;
@@ -2985,35 +3108,83 @@ export function EditorShell({
     if (command.tool === 'get_scene') {
       assertConnected();
       const simulation = getSimulation();
+      const include = new Set(command.input.include ?? ['mjcf', 'nodes', 'runtime']);
+      const kinds = command.input.kinds ? new Set<string>(command.input.kinds) : null;
+      const needles = command.input.names?.map((needle) => needle.toLowerCase());
+      const nodes =
+        graph && include.has('nodes')
+          ? Object.values(graph.nodes)
+              .filter(
+                (node) =>
+                  (!kinds || kinds.has(node.kind)) &&
+                  (!needles || needles.some((needle) => node.name.toLowerCase().includes(needle))),
+              )
+              .map((node) => {
+                if (!simulation || (node.kind !== 'body' && node.kind !== 'camera')) return node;
+                const matrix = matrixFromRuntime(simulation, node);
+                const position = new THREE.Vector3();
+                const rotation = new THREE.Quaternion();
+                matrix.decompose(position, rotation, new THREE.Vector3());
+                const round = (value: number) => Math.round(value * 1e5) / 1e5;
+                return {
+                  ...node,
+                  worldMatrix: matrix.toArray(),
+                  position: position.toArray().map(round),
+                  quaternion: [rotation.w, rotation.x, rotation.y, rotation.z].map(round),
+                };
+              })
+          : undefined;
+      const memory = simulation?.memoryInfo();
       return {
         sceneId: activeSceneId,
         projectId,
         name: sceneName,
         revision,
-        mjcf: baseXml,
-        nodes: graph
-          ? Object.values(graph.nodes).map((node) =>
-              simulation && (node.kind === 'body' || node.kind === 'camera')
-                ? { ...node, worldMatrix: matrixFromRuntime(simulation, node).toArray() }
-                : node,
-            )
-          : [],
+        ...(include.has('mjcf') ? { mjcf: baseXml } : {}),
+        ...(nodes ? { nodes } : {}),
+        ...(include.has('robots') && simulation ? { robots: describeRobots(simulation) } : {}),
+        ...(include.has('runtime') && simulation && memory
+          ? {
+              runtime: {
+                heapReservedBytes: memory.heapBytes,
+                heapLimitBytes: MUJOCO_HEAP_LIMIT_BYTES,
+                modelBytes: memory.modelBytes,
+                dataBytes: memory.dataBytes,
+                meshCount: simulation.model.nmesh,
+                meshVertexCount: simulation.model.nmeshvert,
+                meshTriangleCount: memory.meshTriangles,
+                textureBytes: memory.textureBytes,
+                bodyCount: simulation.model.nbody,
+                geomCount: simulation.model.ngeom,
+                note: 'heapReservedBytes is the browser MuJoCo heap so far (it never shrinks). An edit briefly needs room for two copies of the model; if one runs out of memory the editor frees the old copy and retries once.',
+              },
+            }
+          : {}),
         dirty: documentDirty,
         blockedReason: mcpBlockedReason,
+        ...(simulation
+          ? {}
+          : {
+              compiled: false,
+              compileError:
+                getLastLoadError() ??
+                'No compiled model: the last edit failed, possibly because the browser MuJoCo memory is full. Call undo, or ask the user to reload the tab.',
+            }),
         coordinates: 'Z-up, meters, kilograms',
         angleUnit: compilerAngleUnit(baseXml),
       };
     }
-    if (command.tool === 'render_camera') {
-      assertConnected();
-      const simulation = getSimulation();
-      if (!simulation || !graph) throw new Error('No compiled scene is available to render.');
-      const target = resolveRenderTarget(graph, command.input);
+    const captureRender = async (
+      simulation: NonNullable<ReturnType<typeof getSimulation>>,
+      input: RenderCameraInput,
+    ): Promise<RenderCameraResult> => {
+      if (!graph) throw new Error('No compiled scene is available to render.');
+      const target = resolveRenderTarget(graph, input);
       const size = renderSize(
         target.kind === 'camera'
           ? simulation.cameraOutputSize(target.node.mjIndex)
           : FREE_VIEW_SIZE,
-        command.input,
+        input,
       );
       const id = randomUuid();
       const captured = await new Promise<CameraCaptureResult>((resolve) => {
@@ -3029,12 +3200,13 @@ export function EditorShell({
           clearTimeout(timer);
           resolve(result);
         });
-        setCameraCapture({ id, view: target, ...size, hideSplat: command.input.hideSplat });
+        setCameraCaptureStarted(true);
+        setCameraCapture({ id, view: target, ...size, hideSplat: input.hideSplat });
       });
       cameraCaptureWaiters.current.delete(id);
       setCameraCapture((current) => (current?.id === id ? null : current));
       if ('error' in captured) throw new Error(captured.error);
-      const result: RenderCameraResult = {
+      return {
         image: captured.dataUrl.slice(captured.dataUrl.indexOf(',') + 1),
         mimeType: 'image/png',
         ...size,
@@ -3043,14 +3215,163 @@ export function EditorShell({
         clipping: simulation.cameraClipping,
         splat: captured.splat,
       };
-      return result;
+    };
+    if (command.tool === 'render_camera') {
+      assertConnected();
+      const simulation = getSimulation();
+      if (!simulation || !graph) throw new Error('No compiled scene is available to render.');
+      return captureRender(simulation, command.input);
+    }
+    if (command.tool === 'simulate') {
+      assertConnected();
+      const simulation = getSimulation();
+      if (!simulation || !graph) throw new Error('No compiled scene is available to simulate.');
+      pause();
+      const { joints, frames, keepFinalState, seconds, ...options } = command.input;
+      let path: JointPath | undefined;
+      let reference: JointPath | undefined;
+      let unmatched: string[] = [];
+      let clamped = 0;
+      if (joints) {
+        const sceneJoints = simulation.getScalarJointStates();
+        const found = resolveRecordedJoints(
+          sceneJoints,
+          joints.names,
+          joints.unit,
+          joints.mapping,
+          joints.ignoreUnmatched,
+        );
+        if (!found.resolved.length) {
+          throw new Error(
+            `None of the joint names match the scene. Scene joints: ${sceneJoints.map((joint) => joint.name).join(', ')}. Use mapping.`,
+          );
+        }
+        unmatched = found.unmatched;
+        const columns = found.resolved.map(({ key }) => joints.names.indexOf(key));
+        const jointIndices = found.resolved.map(
+          ({ joint }) => (joint as (typeof sceneJoints)[number]).index,
+        );
+        const toPath = (waypoints: typeof joints.waypoints, countClamped: boolean): JointPath => ({
+          jointIndices,
+          times: waypoints.map((waypoint) => waypoint.time),
+          positions: waypoints.map((waypoint, index) => {
+            if (waypoint.positions.length !== joints.names.length) {
+              throw new Error(
+                `Waypoint ${index} needs one value per name (${joints.names.length}).`,
+              );
+            }
+            return found.resolved.map(({ joint, toScene }, column) => {
+              const value = toScene(waypoint.positions[columns[column]]);
+              if (!joint.limited) return value;
+              const bounded = Math.min(joint.range[1], Math.max(joint.range[0], value));
+              if (
+                countClamped &&
+                Math.abs(bounded - value) > (joint.range[1] - joint.range[0]) * 1e-3
+              )
+                clamped++;
+              return bounded;
+            });
+          }),
+        });
+        path = toPath(joints.waypoints, true);
+        if (joints.referenceWaypoints) reference = toPath(joints.referenceWaypoints, false);
+      }
+      const start = captureState(simulation);
+      const snapshotTimes = frames
+        ? Array.from({ length: frames.count }, (_, index) =>
+            frames.count === 1 ? seconds : (seconds * index) / (frames.count - 1),
+          )
+        : [];
+      let outcome: ReturnType<typeof runRollout>;
+      try {
+        outcome = runRollout(simulation, { ...options, seconds, path, reference, snapshotTimes });
+      } catch (error) {
+        restoreState(simulation, start);
+        throw error;
+      }
+      const end = captureState(simulation);
+      const images: (RenderCameraResult & { time: number })[] = [];
+      try {
+        for (const [index, snapshot] of outcome.snapshots.entries()) {
+          assertConnected();
+          restoreState(simulation, snapshot);
+          const rendered = await captureRender(simulation, {
+            camera: frames!.camera,
+            width: frames!.width,
+            height: frames!.height,
+            hideSplat: false,
+          });
+          images.push({ ...rendered, time: Math.round(snapshotTimes[index] * 1000) / 1000 });
+        }
+      } finally {
+        restoreState(simulation, keepFinalState ? end : start);
+      }
+      return {
+        ...outcome.result,
+        ...(unmatched.length ? { unmatchedJoints: unmatched } : {}),
+        ...(clamped ? { clampedValues: clamped } : {}),
+        frames: images,
+        keptFinalState: keepFinalState,
+      };
+    }
+    if (command.tool === 'reset_simulation') {
+      assertConnected();
+      const simulation = getSimulation();
+      if (!simulation) throw new Error('No compiled scene is available.');
+      pause();
+      simulation.reset();
+      return {
+        reset: true,
+        hasResetPose: simulation.hasResetPose,
+        message: 'The simulation is back at its reset pose (the home pose when one is set).',
+      };
+    }
+    if (command.tool === 'export_scene_bundle') {
+      assertConnected();
+      if (status !== 'ready' || !getSimulation()) {
+        throw new Error('No compiled scene is available to replay. Fix the scene first.');
+      }
+      // Physics does not use the splat backdrop, so the bundle leaves it out.
+      const bundle = await exportScenePackage(baseXml, sceneName, [
+        ...stagedRuntimeFiles.current.values(),
+      ]);
+      assertConnected();
+      return bundle;
+    }
+    if (command.tool === 'snapshot') {
+      assertConnected();
+      const snapshots = mcpSnapshotsRef.current;
+      const { name } = command.input;
+      const action = command.input.action ?? (name ? 'save' : 'list');
+      if (action !== 'list' && !name) throw new Error(`Give a name to ${action} a save point.`);
+      if (action === 'save') {
+        if (!snapshots.has(name!) && snapshots.size >= 10) {
+          throw new Error('Ten save points exist; delete one first.');
+        }
+        snapshots.set(name!, {
+          xml: baseXml,
+          homePose: { ...(homePose ?? {}) },
+          savedAt: new Date().toISOString(),
+        });
+      } else if (action === 'delete' && !snapshots.delete(name!)) {
+        throw new Error(`No save point named '${name}'.`);
+      }
+      return {
+        snapshots: [...snapshots].map(([key, value]) => ({ name: key, savedAt: value.savedAt })),
+        message:
+          'Save points live in this editor tab until it reloads; restore_snapshot goes back to one.',
+      };
     }
     if (command.tool === 'check_scene') {
       assertConnected();
       const simulation = getSimulation();
       if (!simulation) throw new Error('No compiled scene is available to check.');
       // Runs synchronously: the settle test steps and restores the live model between frames.
-      return checkScene(simulation, command.input.settleSeconds);
+      return checkScene(simulation, command.input.settleSeconds, {
+        graspApproach: command.input.graspApproach,
+        sharedPoints: command.input.sharedPoints,
+        allowContacts: command.input.allowContacts,
+      });
     }
     if (command.tool === 'detect_table') {
       assertConnected();
@@ -3082,6 +3403,27 @@ export function EditorShell({
       });
       return { ...result, docs: result.docs.map(mcpAssetSummary) };
     }
+    if (command.tool === 'list_revisions') {
+      assertConnected();
+      if (!projectId || !activeSceneId) throw new Error('Save the scene once to keep revisions.');
+      return {
+        revisions: listSceneRevisions(projectId, activeSceneId).map((entry) => ({
+          id: entry.id,
+          name: entry.name,
+          createdAt: entry.createdAt,
+          hasHomePose: Boolean(entry.homePose),
+        })),
+        message: 'Revisions are kept in this browser, one per save (up to 50).',
+      };
+    }
+    if (command.tool === 'rename_scene') {
+      assertCurrent();
+      if (!activeSceneId) throw new Error('Save the scene once before renaming it.');
+      const renamed = await updateSceneName(activeSceneId, command.input.name);
+      assertConnected();
+      setSceneName(renamed.name);
+      return { id: renamed.id, name: renamed.name, renamed: true };
+    }
     assertCurrent();
     if (command.input.expectedRevision !== revision) {
       throw new Error(
@@ -3089,6 +3431,115 @@ export function EditorShell({
       );
     }
     pause();
+    if (command.tool === 'undo') {
+      let undone = 0;
+      for (; undone < command.input.steps; undone++) {
+        const entry = undo();
+        if (!entry) break;
+        if (!applyCompiledXml(entry.xml, sceneName, 'history')) {
+          throw new Error(
+            getLastLoadError() ?? `Undo step ${undone + 1} did not compile; read get_scene.`,
+          );
+        }
+      }
+      return {
+        compiled: true,
+        saved: false,
+        undone,
+        message: undone
+          ? 'Undone. Use revision for the next edit.'
+          : 'Nothing to undo in this editor session.',
+      };
+    }
+    if (command.tool === 'redo') {
+      let redone = 0;
+      for (; redone < command.input.steps; redone++) {
+        const entry = redo();
+        if (!entry) break;
+        if (!applyCompiledXml(entry.xml, sceneName, 'history')) {
+          throw new Error(
+            getLastLoadError() ?? `Redo step ${redone + 1} did not compile; read get_scene.`,
+          );
+        }
+      }
+      return {
+        compiled: true,
+        saved: false,
+        redone,
+        message: redone
+          ? 'Redone. Use revision for the next edit.'
+          : 'Nothing to redo: no undone edits, or an edit since the last undo.',
+      };
+    }
+    if (command.tool === 'set_mjcf') {
+      if (!applyBackdropPose(command.input.mjcf)) {
+        throw new Error(
+          getLastLoadError() ?? 'MuJoCo rejected the document. No edits were committed.',
+        );
+      }
+      return {
+        compiled: true,
+        saved: false,
+        message: 'MJCF replaced (one undo entry). Use revision for the next edit.',
+      };
+    }
+    if (command.tool === 'restore_revision') {
+      const entry =
+        projectId && activeSceneId
+          ? listSceneRevisions(projectId, activeSceneId).find(
+              (candidate) => candidate.id === command.input.revisionId,
+            )
+          : undefined;
+      if (!entry)
+        throw new Error(`No revision '${command.input.revisionId}'. Call list_revisions.`);
+      if (!applyRevision(entry, 'incremental')) {
+        throw new Error(getLastLoadError() ?? 'The revision no longer compiles.');
+      }
+      return {
+        compiled: true,
+        saved: false,
+        restored: entry.id,
+        name: entry.name,
+        message: 'Restored (one undo entry); save_scene keeps it.',
+      };
+    }
+    if (command.tool === 'restore_snapshot') {
+      const snapshot = mcpSnapshotsRef.current.get(command.input.name);
+      if (!snapshot) throw new Error(`No save point named '${command.input.name}'.`);
+      assertCurrent();
+      if (snapshot.xml !== baseXml && !applyCompiledXml(snapshot.xml, sceneName, 'incremental')) {
+        throw new Error(getLastLoadError() ?? 'The save point no longer compiles.');
+      }
+      const pose = Object.keys(snapshot.homePose).length ? { ...snapshot.homePose } : null;
+      if (pose) {
+        setResetPose(pose);
+        setHomePose(pose);
+      } else {
+        clearHomePose();
+      }
+      setHomePoseStatus(null);
+      return {
+        compiled: true,
+        saved: false,
+        restored: command.input.name,
+        message: 'Restored (one undo entry). Use revision for the next edit.',
+      };
+    }
+    if (command.tool === 'apply_calibration') {
+      const candidate = applyCalibration(baseXml, command.input.parameters);
+      assertCurrent();
+      if (!applyCompiledXml(candidate, sceneName, 'incremental')) {
+        throw new Error(
+          getLastLoadError() ?? 'MuJoCo rejected the calibrated scene. No edits were committed.',
+        );
+      }
+      return {
+        compiled: true,
+        saved: false,
+        applied: command.input.parameters.length,
+        message: 'Calibration written (one undo entry); save_scene keeps it.',
+      };
+    }
     if (command.tool === 'apply_scene_operations' || command.tool === 'add_table') {
       if (!graph) throw new Error('No compiled scene graph is available.');
       const operations =
@@ -3105,8 +3556,7 @@ export function EditorShell({
       return {
         compiled: true,
         saved: false,
-        message:
-          'Scene updated. Call get_scene to inspect new names and revision before the next edit or save.',
+        message: 'Scene updated. created lists new node names; use revision for the next edit.',
       };
     }
     if (command.tool === 'add_scan_table') {
@@ -3126,7 +3576,7 @@ export function EditorShell({
         compiled: true,
         saved: false,
         name: inserted.name,
-        message: `Added ${inserted.name}. Call get_scene for the new revision, then place_object to set objects on it.`,
+        message: `Added ${inserted.name}. Use place_object to set objects on it.`,
       };
     }
     if (command.tool === 'clean_splat') {
@@ -3174,7 +3624,7 @@ export function EditorShell({
         cleanup: calibration.cleanup,
         hiddenGaussians: removedCount(splatPointsRef.current, calibration),
         visibleGaussians: splatPointsRef.current.length,
-        message: 'Updated. Check with render_camera; call get_scene for the new revision.',
+        message: 'Updated. Check with render_camera.',
       };
     }
     if (command.tool === 'place_object') {
@@ -3221,7 +3671,7 @@ export function EditorShell({
         quat: plan.quat,
         restsOn: plan.support,
         supportTop: plan.supportTop,
-        message: `Placed on ${plan.support}. Call get_scene for the new revision; check_scene confirms it rests.`,
+        message: `Placed on ${plan.support}. check_scene confirms it rests.`,
       };
     }
     if (command.tool === 'set_object_physics') {
@@ -3309,7 +3759,7 @@ export function EditorShell({
         scaledBy: factor ?? 1,
         ...(category ? { category, typical } : {}),
         ...(collision ? { collision } : {}),
-        message: 'Updated. Call get_scene for the new revision.',
+        message: 'Updated. Use revision for the next edit.',
       };
     }
     if (command.tool === 'set_home_pose') {
@@ -3319,6 +3769,7 @@ export function EditorShell({
         simulation.getScalarJointStates(),
         command.input.jointPositions,
         command.input.unit,
+        command.input.mapping,
       );
       // Joints left out keep their current reset value, so a partial recording still gives a full pose.
       const pose = { ...homePose, ...positions };
@@ -3331,12 +3782,15 @@ export function EditorShell({
         saved: false,
         jointPositions: pose,
         unit: 'radians (hinge) or meters (slide)',
-        message:
-          'Reset pose set and the arm moved there. Call get_scene for the new revision; save_scene keeps it with the scene.',
+        message: 'Reset pose set and the arm moved there; save_scene keeps it with the scene.',
       };
     }
     if (command.tool === 'add_robot') {
-      const robot = await getRobot(command.input.robotId);
+      const robot = await getRobot(command.input.robotId).catch(() => {
+        throw new Error(
+          `Robot ${command.input.robotId} does not exist in this project's catalog. Call list_robots.`,
+        );
+      });
       assertCurrent();
       const { position, yaw } = command.input;
       const bodyName = await addRobotToScene(robot, assertCurrent, { position, yaw });
@@ -3344,7 +3798,7 @@ export function EditorShell({
         compiled: true,
         saved: false,
         bodyName,
-        message: 'Robot added. Call get_scene to inspect its names and position.',
+        message: 'Robot added. created lists its node names; use revision for the next edit.',
       };
     }
     if (command.tool === 'add_asset') {
@@ -3366,7 +3820,7 @@ export function EditorShell({
       return {
         compiled: true,
         saved: false,
-        message: 'Object added. Call get_scene to inspect its names and position.',
+        message: 'Object added. created lists its node names; use revision for the next edit.',
       };
     }
     if (!projectId || !sceneName.trim() || currentHomePoseError) {
@@ -3386,11 +3840,14 @@ export function EditorShell({
         mcpControls={
           <McpPanel
             key={activeSceneId ?? 'new'}
-            onCommand={handleMcpCommand}
+            onCommand={runMcpCommand}
             projectId={projectId}
+            resumeKey={activeSceneId ? String(activeSceneId) : undefined}
+            scene={mcpScene}
+            unsavedChanges={documentDirty}
             unavailableReason={
               !activeSceneId
-                ? 'Save this new scene once before enabling MCP. The agent can then build and save its contents.'
+                ? 'Save this new scene once so the agent can work on it. The agent can then build and save its contents.'
                 : undefined
             }
           />
@@ -3622,7 +4079,8 @@ export function EditorShell({
             <RobotBrowserPanel projectId={projectId} onAddToScene={addRobotToScene} />
           ) : leftPanel === 'splat' ? (
             <SplatBrowserPanel
-              onFileSelected={handleSplatFileSelected}
+              onFileSelected={handleSplatFileChosen}
+              upload={splatUpload}
               onClear={handleClearSplat}
               onCalibrationChange={handleSplatCalibrationChange}
               onAutoLevel={handleSplatAutoLevel}
@@ -3740,6 +4198,7 @@ export function EditorShell({
             <CameraPreviewWindow
               cameraId={previewCameraId}
               onClose={() => setPreviewCameraId(null)}
+              onCameraChange={setPreviewCameraId}
               textureUrlsByMaterial={textureUrlsByMaterial}
               textureUrlsByGeom={textureUrlsByGeom}
               textureFaceByGeom={textureFaceByGeom}
@@ -3750,7 +4209,7 @@ export function EditorShell({
               splatCleanup={splatCalibration.cleanup}
             />
           )}
-          {cameraCapture && (
+          {cameraCaptureStarted && (
             <CameraCapture
               request={cameraCapture}
               onDone={(id, result) => cameraCaptureWaiters.current.get(id)?.(result)}

@@ -26,6 +26,9 @@ export type SceneIssueCode =
   | 'camera_resolution'
   | 'no_objects'
   | 'no_robot'
+  | 'no_tool_site'
+  | 'robot_overlap'
+  | 'shared_point_unreachable'
   | 'no_container'
   | 'container_unreachable'
   | 'container_too_small'
@@ -57,6 +60,7 @@ export interface SceneCheckResult {
     clearance: GraspClearance[] | null;
   }[];
   cameras: { name: string; resolution: [number, number] | null }[];
+  sharedPoints?: SharedPointReach[];
   issues: SceneIssue[];
 }
 
@@ -76,6 +80,8 @@ export const FIXED_JAW_CLEARANCE = 0.015;
 export const MOVING_JAW_CLEARANCE = 0.04;
 /** Probes stop here: farther geometry never blocks a grasp. */
 export const GRASP_CLEARANCE_RANGE = 0.2;
+/** Objects whose narrowest side exceeds this are not pick-and-place items (mats, boards). */
+export const MAX_GRASP_WIDTH = 0.15;
 
 export interface GraspClearance {
   /** Horizontal unit axis in world coordinates (the object's x or y axis, flattened). */
@@ -112,12 +118,14 @@ function distance(a: Vec3, b: Vec3): number {
   return Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
 }
 
-interface Inventory {
+export interface Inventory {
   bodyName: (index: number) => string;
   /** Root bodies (children of world) that move freely: the objects a task can use. */
   objects: number[];
-  /** Root bodies with at least two hinge or slide joints in their subtree. */
+  /** Fixed-base root bodies with at least two hinge or slide joints in their subtree. */
   robots: number[];
+  /** Free-joint root bodies with at least two hinge or slide joints: quadrupeds, humanoids. */
+  mobileRobots: number[];
   /** Other root bodies with geometry (tables, containers, pads). */
   fixtures: number[];
 }
@@ -209,7 +217,7 @@ function interiorHalfSize(simulation: Simulation, name: string): [number, number
   return null;
 }
 
-function inventory(simulation: Simulation): Inventory {
+export function inventory(simulation: Simulation): Inventory {
   const model = simulation.model;
   const parent = model.body_parentid as Int32Array;
   const jointAddress = model.body_jntadr as Int32Array;
@@ -220,6 +228,7 @@ function inventory(simulation: Simulation): Inventory {
   const bodyName = (index: number) => simulation.nameAt(bodyNames[index]) || `body ${index}`;
   const objects: number[] = [];
   const robots: number[] = [];
+  const mobileRobots: number[] = [];
   const fixtures: number[] = [];
   const geomCount = model.body_geomnum as Int32Array;
   const robotJoints = new Map<number, number>();
@@ -231,11 +240,14 @@ function inventory(simulation: Simulation): Inventory {
   for (let body = 1; body < model.nbody; body++) {
     if (parent[body] !== 0 || bodyName(body) === SPLAT_BACKDROP_BODY) continue;
     const joint = jointAddress[body];
-    if (joint >= 0 && jointType[joint] === FREE_JOINT) objects.push(body);
-    else if ((robotJoints.get(body) ?? 0) >= 2) robots.push(body);
+    const articulated = (robotJoints.get(body) ?? 0) >= 2;
+    const floating = joint >= 0 && jointType[joint] === FREE_JOINT;
+    if (floating && articulated) mobileRobots.push(body);
+    else if (floating) objects.push(body);
+    else if (articulated) robots.push(body);
     else if (geomCount[body] > 0 || subtreeHasGeoms(body)) fixtures.push(body);
   }
-  return { bodyName, objects, robots, fixtures };
+  return { bodyName, objects, robots, mobileRobots, fixtures };
 
   function subtreeHasGeoms(root: number): boolean {
     for (let body = root + 1; body < model.nbody; body++) {
@@ -255,6 +267,70 @@ const REACH_HEIGHT_BAND = 0.03;
 export const COMFORTABLE_GRASP_TILT_DEGREES = 20;
 /** The steepest tilt pick-and-place grasps still use; beyond its reach an object is unreachable. */
 export const MAX_GRASP_TILT_DEGREES = 45;
+/** Any finger direction: side grasps and handovers. */
+export const ANY_GRASP_TILT_DEGREES = 180;
+/** Finger tilts (from straight down) reported for shared points, narrowest first. */
+const SHARED_POINT_TILTS = [
+  { tilt: COMFORTABLE_GRASP_TILT_DEGREES, label: 'top-down' },
+  { tilt: MAX_GRASP_TILT_DEGREES, label: 'tilted' },
+  { tilt: 100, label: 'side' },
+  { tilt: ANY_GRASP_TILT_DEGREES, label: 'any' },
+] as const;
+
+export interface CheckSceneOptions {
+  graspApproach?: 'top-down' | 'any';
+  sharedPoints?: readonly Vec3[];
+  allowContacts?: readonly ContactAllowance[];
+}
+
+/** Intended contact between two bodies (either order) up to `maxDepthMm` deep. */
+export interface ContactAllowance {
+  body: string;
+  other: string;
+  maxDepthMm: number;
+}
+
+function isAllowed(overlap: ObjectOverlap, allowed: readonly ContactAllowance[]): boolean {
+  return allowed.some(
+    (rule) =>
+      ((rule.body === overlap.body && rule.other === overlap.other) ||
+        (rule.body === overlap.other && rule.other === overlap.body)) &&
+      overlap.depth * 1000 <= rule.maxDepthMm,
+  );
+}
+
+export interface SharedPointReach {
+  point: Vec3;
+  robots: {
+    name: string;
+    horizontalDistance: number;
+    /** The narrowest finger tilt that reaches the point, or null when it is out of reach. */
+    reachableAt: (typeof SHARED_POINT_TILTS)[number]['label'] | null;
+  }[];
+  /** At least two robots reach the point. */
+  shared: boolean;
+}
+
+/** Which arms reach each point, and how steeply their fingers must tilt there. */
+function sharedPointReach(points: readonly Vec3[], robots: RobotReach[]): SharedPointReach[] {
+  return points.map((point) => {
+    const reaches = robots.map((robot) => {
+      const gap = Math.hypot(point[0] - robot.base[0], point[1] - robot.base[1]);
+      const height = point[2] - robot.base[2];
+      const fit = SHARED_POINT_TILTS.find(({ tilt }) => gap <= reachAt(robot, height, tilt));
+      return {
+        name: robot.name,
+        horizontalDistance: Math.round(gap * 1000) / 1000,
+        reachableAt: fit?.label ?? null,
+      };
+    });
+    return {
+      point,
+      robots: reaches,
+      shared: reaches.filter((reach) => reach.reachableAt !== null).length >= 2,
+    };
+  });
+}
 
 interface RobotReach {
   name: string;
@@ -263,6 +339,8 @@ interface RobotReach {
   /** Farthest the tool point gets from the base in any pose. */
   reach: number;
   toolSite: string;
+  /** No site: the reach was measured at the deepest link's origin instead. */
+  estimated: boolean;
   /** Per sampled pose: horizontal distance, height relative to the base, and finger downward cosine. */
   horizontal: Float64Array;
   height: Float64Array;
@@ -304,18 +382,38 @@ function sampleReach(simulation: Simulation, root: number, name: string): RobotR
   for (let site = 0; site < model.nsite; site++) {
     if (rootOf[siteBody[site]] === root) sites.push(site);
   }
-  if (!joints.length || !sites.length) return null;
+  if (!joints.length) return null;
   const baseBody = Math.min(...joints.map((joint) => jointBody[joint]));
   const base = vector(simulation.bodyPositions, baseBody);
   const siteName = (site: number) => simulation.nameAt(siteNames[site]);
-  const named = sites.filter((site) => TOOL_SITE.test(siteName(site)));
   const sitePositions = data.site_xpos as Float64Array;
-  const tool = (named.length ? named : sites).reduce((best, site) =>
-    distance(vector(sitePositions, site), base) > distance(vector(sitePositions, best), base)
-      ? site
-      : best,
-  );
-  const toolBody = siteBody[tool];
+  const parent = model.body_parentid as Int32Array;
+  const bodyNames = model.name_bodyadr as Int32Array;
+  // Without a site, the deepest link stands in for the tool point (imported arms often lack one).
+  const leafBody = (() => {
+    let best = -1;
+    let bestDepth = -1;
+    for (let body = root; body < model.nbody; body++) {
+      if (rootOf[body] !== root) continue;
+      let depth = 0;
+      for (let walk = body; walk !== root && walk > 0; walk = parent[walk]) depth++;
+      if (depth > bestDepth) [best, bestDepth] = [body, depth];
+    }
+    return best;
+  })();
+  const estimated = !sites.length;
+  if (estimated && leafBody <= root) return null;
+  const named = sites.filter((site) => TOOL_SITE.test(siteName(site)));
+  const tool = estimated
+    ? -1
+    : (named.length ? named : sites).reduce((best, site) =>
+        distance(vector(sitePositions, site), base) > distance(vector(sitePositions, best), base)
+          ? site
+          : best,
+      );
+  const toolBody = estimated ? parent[leafBody] : siteBody[tool];
+  const toolPoint = () =>
+    estimated ? vector(simulation.bodyPositions, leafBody) : vector(sitePositions, tool);
   const qpos = data.qpos as Float64Array;
   const next = random(0x5eed);
   const horizontal = new Float64Array(REACH_SAMPLES);
@@ -331,7 +429,7 @@ function sampleReach(simulation: Simulation, root: number, name: string): RobotR
       qpos[jointQpos[joint]] = low + (high - low) * next();
     }
     simulation.mujoco.mj_kinematics(simulation.model, data);
-    const point = vector(sitePositions, tool);
+    const point = toolPoint();
     const origin = vector(simulation.bodyPositions, toolBody);
     const finger = [point[0] - origin[0], point[1] - origin[1], point[2] - origin[2]];
     const length = Math.hypot(...finger) || 1;
@@ -340,7 +438,10 @@ function sampleReach(simulation: Simulation, root: number, name: string): RobotR
     down[sample] = -finger[2] / length;
     reach = Math.max(reach, distance(point, base));
   }
-  return { name, base, reach, toolSite: siteName(tool), horizontal, height, down };
+  const toolSite = estimated
+    ? simulation.nameAt(bodyNames[leafBody]) || `body ${leafBody}`
+    : siteName(tool);
+  return { name, base, reach, toolSite, estimated, horizontal, height, down };
 }
 
 /** Farthest horizontal reach at a height (relative to the base) with fingers within `tilt` of down. */
@@ -356,7 +457,7 @@ function reachAt(robot: RobotReach, height: number, tiltDegrees: number): number
 }
 
 /** Saves the live state, runs `work`, and restores it exactly (nothing changes in the editor). */
-function withRestoredState<T>(simulation: Simulation, work: () => T): T {
+export function withRestoredState<T>(simulation: Simulation, work: () => T): T {
   const data = simulation.data as unknown as Record<string, Float64Array> & { time: number };
   const saved = STATE_FIELDS.flatMap((field) =>
     data[field] && data[field].length ? [[field, Float64Array.from(data[field])] as const] : [],
@@ -543,13 +644,50 @@ export function objectOverlaps(simulation: Simulation): ObjectOverlap[] {
   return [...deepest.values()].sort((a, b) => b.depth - a.depth);
 }
 
-function overlapIssues(simulation: Simulation): SceneIssue[] {
-  return objectOverlaps(simulation).map(({ body, other, depth }) => ({
+function overlapIssues(
+  simulation: Simulation,
+  allowed: readonly ContactAllowance[] = [],
+): SceneIssue[] {
+  return objectOverlaps(simulation)
+    .filter((overlap) => !isAllowed(overlap, allowed))
+    .map(({ body, other, depth }) => ({
+      level: 'error',
+      code: 'overlap',
+      node: body,
+      message: `'${body}' starts ${(depth * 1000).toFixed(0)} mm inside '${other}'.`,
+      fix: `Move '${body}' so it rests on '${other}' instead of inside it: raise or shift its pos with apply_scene_operations set_attribute.`,
+    }));
+}
+
+/** Fixed-base robots whose geometry starts inside a table or other fixture (a sunken base). */
+function robotOverlapIssues(simulation: Simulation, found: Inventory): SceneIssue[] {
+  const model = simulation.model;
+  const data = simulation.data;
+  const geomBody = model.geom_bodyid as Int32Array;
+  const rootOf = model.body_rootid as Int32Array;
+  const robots = new Set(found.robots);
+  const fixtures = new Set(found.fixtures);
+  const deepest = new Map<string, { robot: string; other: string; depth: number }>();
+  for (let index = 0; index < data.ncon; index++) {
+    const contact = data.contact.get(index);
+    if (!contact) continue;
+    const depth = -contact.dist;
+    const roots = [rootOf[geomBody[contact.geom1]], rootOf[geomBody[contact.geom2]]];
+    (contact as { delete?: () => void }).delete?.();
+    if (depth <= OVERLAP_TOLERANCE) continue;
+    const side = robots.has(roots[0]) ? 0 : robots.has(roots[1]) ? 1 : -1;
+    if (side < 0 || !fixtures.has(roots[1 - side])) continue;
+    const robot = found.bodyName(roots[side]);
+    const other = found.bodyName(roots[1 - side]);
+    const key = `${robot}\u0000${other}`;
+    if (depth > (deepest.get(key)?.depth ?? 0)) deepest.set(key, { robot, other, depth });
+  }
+  return [...deepest.values()].map(({ robot, other, depth }) => ({
     level: 'error',
-    code: 'overlap',
-    node: body,
-    message: `'${body}' starts ${(depth * 1000).toFixed(0)} mm inside '${other}'.`,
-    fix: `Move '${body}' so it rests on '${other}' instead of inside it: raise or shift its pos with apply_scene_operations set_attribute.`,
+    code: 'robot_overlap',
+    node: robot,
+    message: `'${robot}' starts ${(depth * 1000).toFixed(0)} mm inside '${other}'.`,
+    fix: `Raise or move '${robot}' so its base rests on '${other}' (apply_scene_operations set_attribute pos on the robot root).`,
   }));
 }
 
@@ -648,6 +786,7 @@ function containerIssues(
       const size = [objectBounds[1] - objectBounds[0], objectBounds[3] - objectBounds[2]].sort(
         (a, b) => a - b,
       );
+      if (size[0] > MAX_GRASP_WIDTH) continue;
       const room = [...opening].sort((a, b) => a - b);
       if (size[0] >= room[0] || size[1] >= room[1]) {
         const object = found.bodyName(body);
@@ -664,14 +803,24 @@ function containerIssues(
   return issues;
 }
 
-export function checkScene(simulation: Simulation, settleSeconds = 1): SceneCheckResult {
+export function checkScene(
+  simulation: Simulation,
+  settleSeconds = 1,
+  options: CheckSceneOptions = {},
+): SceneCheckResult {
   const model = simulation.model;
+  const anyApproach = options.graspApproach === 'any';
+  const comfortableTilt = anyApproach ? ANY_GRASP_TILT_DEGREES : COMFORTABLE_GRASP_TILT_DEGREES;
+  const maximumTilt = anyApproach ? ANY_GRASP_TILT_DEGREES : MAX_GRASP_TILT_DEGREES;
   const found = inventory(simulation);
   const issues: SceneIssue[] = [];
   simulation.forward();
-  issues.push(...overlapIssues(simulation));
+  issues.push(...overlapIssues(simulation, options.allowContacts));
+  issues.push(...robotOverlapIssues(simulation, found));
   const clearances = found.robots.length
-    ? found.objects.map((body) => graspClearance(simulation, body, found.robots))
+    ? found.objects.map((body) =>
+        graspClearance(simulation, body, [...found.robots, ...found.mobileRobots]),
+      )
     : null;
 
   const motion = settle(simulation, found.objects, settleSeconds);
@@ -720,6 +869,28 @@ export function checkScene(simulation: Simulation, settleSeconds = 1): SceneChec
       fix: 'Add one with list_robots and add_robot.',
     });
   }
+  const measured = new Set(robots.map((robot) => robot.name));
+  for (const robot of robots) {
+    if (!robot.estimated) continue;
+    issues.push({
+      level: 'warning',
+      code: 'no_tool_site',
+      node: robot.name,
+      message: `'${robot.name}' has no tool site, so its reach was estimated from its last link '${robot.toolSite}'.`,
+      fix: `Add a site between its gripper fingers (for example 'gripper_tcp') with set_mjcf for an exact reach check.`,
+    });
+  }
+  for (const body of found.robots) {
+    const name = found.bodyName(body);
+    if (measured.has(name)) continue;
+    issues.push({
+      level: 'error',
+      code: 'no_tool_site',
+      node: name,
+      message: `'${name}' has joints but no site, so its reach was not checked.`,
+      fix: `Give '${name}' a site between its gripper fingers (for example 'gripper_tcp') in its catalog model, then add the robot again.`,
+    });
+  }
   if (!found.objects.length) {
     issues.push({
       level: 'warning',
@@ -739,20 +910,24 @@ export function checkScene(simulation: Simulation, settleSeconds = 1): SceneChec
         return {
           robot,
           gap,
-          comfortable: reachAt(robot, height, COMFORTABLE_GRASP_TILT_DEGREES),
-          maximum: reachAt(robot, height, MAX_GRASP_TILT_DEGREES),
+          comfortable: reachAt(robot, height, comfortableTilt),
+          maximum: reachAt(robot, height, maximumTilt),
         };
       });
       const best = options.sort((a, b) => b.maximum - b.gap - (a.maximum - a.gap))[0];
       const { robot, gap, comfortable, maximum } = best;
       const where = `'${name}' is ${cm(gap)} (horizontally) from the base of '${robot.name}'`;
       if (gap > maximum) {
+        const target = comfortable > 0 ? comfortable : maximum;
         issues.push({
           level: 'error',
           code: 'unreachable',
           node: name,
-          message: `${where}; at that height its gripper reaches at most ${cm(maximum)} pointing down.`,
-          fix: `Move '${name}' within about ${cm(comfortable)} of the robot base, or move the robot closer.`,
+          message: `${where}; at that height its gripper reaches at most ${cm(maximum)}${anyApproach ? '' : ' pointing down'}.`,
+          fix:
+            target > 0
+              ? `Move '${name}' within about ${cm(target)} of the robot base, or move the robot closer.`
+              : `The gripper cannot reach the height of '${name}' at all: put it on a surface near the robot's base height, or move or raise the robot.`,
         });
       } else if (gap > comfortable) {
         issues.push({
@@ -768,6 +943,20 @@ export function checkScene(simulation: Simulation, settleSeconds = 1): SceneChec
 
   if (found.objects.length && found.robots.length) {
     issues.push(...containerIssues(simulation, found, robots));
+  }
+  const sharedPoints = options.sharedPoints?.length
+    ? sharedPointReach(options.sharedPoints, robots)
+    : undefined;
+  for (const shared of sharedPoints ?? []) {
+    if (shared.shared) continue;
+    const where = shared.point.map((value) => value.toFixed(3)).join(', ');
+    const reaching = shared.robots.filter((robot) => robot.reachableAt).map((robot) => robot.name);
+    issues.push({
+      level: 'error',
+      code: 'shared_point_unreachable',
+      message: `Fewer than two arms reach (${where})${reaching.length ? `; only '${reaching[0]}' does` : ''}.`,
+      fix: 'Move the arms (or the meeting point) so both bases are within reach of it.',
+    });
   }
   for (const object of objects) {
     if (!object.clearance?.length || object.clearance.some(graspFits)) continue;
@@ -865,6 +1054,75 @@ export function checkScene(simulation: Simulation, settleSeconds = 1): SceneChec
     robots: robots.map(({ name, reach, toolSite }) => ({ name, reach, toolSite })),
     objects,
     cameras: cameras.map(({ name, resolution }) => ({ name, resolution })),
+    ...(sharedPoints ? { sharedPoints } : {}),
     issues,
   };
+}
+
+/** Each arm's base, joints, actuators, sites, and reach, for get_scene's robots section. */
+export function describeRobots(simulation: Simulation) {
+  const model = simulation.model;
+  const found = inventory(simulation);
+  const rootOf = model.body_rootid as Int32Array;
+  const jointBody = model.jnt_bodyid as Int32Array;
+  const jointType = model.jnt_type as Int32Array;
+  const jointRange = model.jnt_range as Float64Array;
+  const jointAxis = model.jnt_axis as Float64Array;
+  const jointNames = model.name_jntadr as Int32Array;
+  const qposAddress = model.jnt_qposadr as Int32Array;
+  const siteBody = model.site_bodyid as Int32Array;
+  const siteNames = model.name_siteadr as Int32Array;
+  const trnType = model.actuator_trntype as Int32Array;
+  const trnId = model.actuator_trnid as Int32Array;
+  const actuatorNames = model.name_actuatoradr as Int32Array;
+  const qpos = simulation.data.qpos as Float64Array;
+  const reach = new Map(
+    withRestoredState(simulation, () =>
+      found.robots.flatMap((body) => sampleReach(simulation, body, found.bodyName(body)) ?? []),
+    ).map((robot) => [robot.name, robot]),
+  );
+  const round = (value: number) => Math.round(value * 1e4) / 1e4;
+  const floating = new Set(found.mobileRobots);
+  return [...found.robots, ...found.mobileRobots].map((root) => {
+    const name = found.bodyName(root);
+    const joints: number[] = [];
+    for (let joint = 0; joint < model.njnt; joint++) {
+      if (rootOf[jointBody[joint]] === root && jointType[joint] !== FREE_JOINT) joints.push(joint);
+    }
+    const jointSet = new Set(joints);
+    const sites: string[] = [];
+    for (let site = 0; site < model.nsite; site++) {
+      if (rootOf[siteBody[site]] === root) sites.push(simulation.nameAt(siteNames[site]));
+    }
+    const actuators: { name: string; joint: string }[] = [];
+    for (let actuator = 0; actuator < model.nu; actuator++) {
+      const joint = trnId[actuator * 2];
+      if (trnType[actuator] !== 0 || !jointSet.has(joint)) continue;
+      actuators.push({
+        name: simulation.nameAt(actuatorNames[actuator]) || `actuator ${actuator}`,
+        joint: simulation.nameAt(jointNames[joint]),
+      });
+    }
+    const robot = reach.get(name);
+    return {
+      name,
+      base: floating.has(root) ? ('floating' as const) : ('fixed' as const),
+      basePosition: Array.from(vector(simulation.bodyPositions, root), round),
+      baseQuaternion: Array.from(
+        (simulation.data.xquat as Float64Array).subarray(root * 4, root * 4 + 4),
+        round,
+      ),
+      joints: joints.map((joint) => ({
+        name: simulation.nameAt(jointNames[joint]),
+        type: ['free', 'ball', 'slide', 'hinge'][jointType[joint]] ?? 'unknown',
+        axis: Array.from(jointAxis.subarray(joint * 3, joint * 3 + 3), round),
+        range: [round(jointRange[joint * 2]), round(jointRange[joint * 2 + 1])],
+        value: round(qpos[qposAddress[joint]]),
+      })),
+      actuators,
+      sites,
+      toolSite: robot?.toolSite ?? null,
+      reach: robot ? round(robot.reach) : null,
+    };
+  });
 }

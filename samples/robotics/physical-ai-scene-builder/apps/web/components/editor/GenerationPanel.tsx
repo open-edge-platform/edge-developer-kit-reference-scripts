@@ -11,9 +11,11 @@ import {
   ChevronRight,
   Crosshair,
   Download,
+  ListChecks,
   LoaderCircle,
   RotateCcw,
   Sparkles,
+  SquareCheck,
   Trash2,
   X,
 } from 'lucide-react';
@@ -23,11 +25,11 @@ import { TeleoperationReviewPanel } from '../teleoperation/TeleoperationReviewPa
 import { AccordionSection as SharedAccordionSection } from './AccordionGroup';
 import {
   AccordionSection,
-  Feedback,
+  GENERATE_SECTION_IDS,
   RangeTable,
   WorkerStartupNotice,
 } from './GenerationPanelControls';
-import { ModelRandomizationControls, ModelSampleList } from './ModelRandomizationControls';
+import { ModelSampleList } from './ModelRandomizationControls';
 import {
   CarryOverNotice,
   EarlierVersionView,
@@ -40,6 +42,7 @@ import {
   MAX_SCENES_PER_GENERATE,
   rangeError,
   saveInputConventionPreference,
+  tiltRangeError,
 } from './generationPanelUtils';
 import { MAX_EXTRA_OBJECTS, type RangeFields } from '@/lib/generation/generationSettings';
 import {
@@ -237,13 +240,7 @@ export function GenerationPanel({
                       id="generate-control-units"
                       aria-label="Control units"
                       className={SELECT_CLASS}
-                      disabled={
-                        !g.inputConventionReady ||
-                        g.isRecording ||
-                        g.streaming ||
-                        g.busy ||
-                        g.batchActive
-                      }
+                      disabled={!g.inputConventionReady || g.isRecording || g.streaming || g.busy}
                       onChange={(event) => {
                         const convention = event.target.value as EvaluationInputConventionV1;
                         g.setInputConvention(convention);
@@ -265,19 +262,34 @@ export function GenerationPanel({
               </dl>
 
               <div className="flex gap-1.5">
-                <Button
-                  aria-label="Reset environment"
-                  className={cn(SMALL_BUTTON_CLASS, 'flex-1')}
-                  disabled={!g.canResetEnvironment}
-                  onClick={() => void g.resetEnvironment()}
-                  size="sm"
-                  title="Restore the selected scene in the worker"
-                  type="button"
-                  variant="outline"
-                >
-                  <RotateCcw />
-                  Reset
-                </Button>
+                {g.canRetryEpisode ? (
+                  <Button
+                    aria-label="Retry episode"
+                    className={cn(SMALL_BUTTON_CLASS, 'flex-1')}
+                    onClick={() => void g.retryEpisode()}
+                    size="sm"
+                    title="Discard this attempt and put the robot and objects back at the start; saved episodes stay"
+                    type="button"
+                    variant="outline"
+                  >
+                    <RotateCcw />
+                    Retry episode
+                  </Button>
+                ) : (
+                  <Button
+                    aria-label="Reset environment"
+                    className={cn(SMALL_BUTTON_CLASS, 'flex-1')}
+                    disabled={!g.canResetEnvironment}
+                    onClick={() => void g.resetEnvironment()}
+                    size="sm"
+                    title="Restore the selected scene in the worker"
+                    type="button"
+                    variant="outline"
+                  >
+                    <RotateCcw />
+                    Reset
+                  </Button>
+                )}
                 <Button
                   aria-label="Download control examples"
                   className={cn(SMALL_BUTTON_CLASS, 'flex-1')}
@@ -293,17 +305,11 @@ export function GenerationPanel({
                 </Button>
               </div>
 
-              {g.batchActive && (
-                <p role="status" className="text-[10px] text-info">
-                  Batch generation running; controls return when it ends.
-                </p>
-              )}
               {g.backdropNote && (
                 <p role="status" aria-label="Backdrop rendering" className="text-[10px] text-muted">
                   {g.backdropNote}
                 </p>
               )}
-              <Feedback error={null} warning={g.runtimeError} message={g.streamingMessage} />
             </section>
 
             <DriverSection
@@ -314,151 +320,11 @@ export function GenerationPanel({
               streamConnected={g.streaming && g.status === 'connected'}
             />
 
-            <section aria-label="Scene" className="space-y-2 border-b border-border px-3 py-3">
-              <div className="flex items-center justify-between gap-2">
-                <h3 className={LABEL_CLASS}>Scene</h3>
-                <div className="flex items-center gap-1.5">
-                  <input
-                    aria-label="Scenes to generate"
-                    className="h-7 w-14 rounded border border-border bg-background px-1.5 text-[10px]"
-                    disabled={g.busy}
-                    max={MAX_SCENES_PER_GENERATE}
-                    min={1}
-                    onChange={(event) =>
-                      g.setSceneCount(clampSceneCount(event.target.valueAsNumber))
-                    }
-                    title="How many randomized scenes one click samples"
-                    type="number"
-                    value={g.sceneCount}
-                  />
-                  {g.generationProgress ? (
-                    <Button
-                      aria-label="Stop generating scenes"
-                      className={SMALL_BUTTON_CLASS}
-                      onClick={g.stopGeneratingScenes}
-                      size="sm"
-                      type="button"
-                      variant="outline"
-                    >
-                      <LoaderCircle className="animate-spin" />
-                      Stop {g.generationProgress}
-                    </Button>
-                  ) : (
-                    <Button
-                      aria-label="Generate scene"
-                      className={SMALL_BUTTON_CLASS}
-                      disabled={!g.canGenerate}
-                      onClick={() => void g.generateScene()}
-                      size="sm"
-                      title="Sample new randomized scenes"
-                      type="button"
-                    >
-                      {g.busy ? <LoaderCircle className="animate-spin" /> : <Sparkles />}
-                      {g.busy ? 'Generating' : 'Generate'}
-                    </Button>
-                  )}
-                </div>
-              </div>
-              {g.generatedCountHint && (
-                <p aria-label="Scene count hint" className="text-[10px] text-muted">
-                  {g.generatedCountHint}
-                </p>
-              )}
-              {session?.carryOver && <CarryOverNotice carryOver={session.carryOver} />}
-              {g.sceneStates.length > 0 && (
-                <>
-                  <div className="flex gap-1.5">
-                    <select
-                      id="generated-scene"
-                      aria-label="Generated scene"
-                      className={cn(SELECT_CLASS, 'flex-1')}
-                      disabled={g.isRecording || g.busy || g.batchActive}
-                      value={session?.activeStateId}
-                      onChange={(event) => void g.selectGeneratedScene(event.target.value)}
-                    >
-                      {g.sceneStates.map((state) => (
-                        <option key={state.stateId} value={state.stateId}>
-                          {state.index === 0 ? `${state.stateId} · Original scene` : state.label}
-                          {state.origin ? ' · carried over' : ''}
-                        </option>
-                      ))}
-                    </select>
-                    <Button
-                      aria-label="Delete generated scene"
-                      className="size-7"
-                      disabled={
-                        g.isRecording ||
-                        g.busy ||
-                        g.batchActive ||
-                        !g.activeState ||
-                        g.activeState.index === 0
-                      }
-                      onClick={() => {
-                        if (!g.activeState || g.activeState.index === 0) return;
-                        g.beginDeleteState({
-                          stateId: g.activeState.stateId,
-                          label: g.activeState.label,
-                        });
-                      }}
-                      size="icon"
-                      title="Delete generated scene"
-                      type="button"
-                      variant="outline"
-                    >
-                      <Trash2 />
-                    </Button>
-                  </div>
-                  <SampleValues state={g.activeState} />
-                </>
-              )}
-              {problems.map((problem) => (
-                <p key={problem} className="text-[10px] leading-relaxed text-warning">
-                  {problem}
-                </p>
-              ))}
-              {g.generationError && (
-                <div className="flex items-start justify-between gap-2" role="alert">
-                  <p className="text-[10px] leading-relaxed text-danger">
-                    Could not prepare the worker: {g.generationError}
-                  </p>
-                  <Button
-                    className={SMALL_BUTTON_CLASS}
-                    disabled={g.busy}
-                    onClick={g.retryPreparation}
-                    size="sm"
-                    type="button"
-                    variant="outline"
-                  >
-                    <RotateCcw />
-                    Retry
-                  </Button>
-                </div>
-              )}
-              {g.busySessionWarning && (
-                <div className="flex items-start justify-between gap-2" role="alert">
-                  <p className="text-[10px] leading-relaxed text-warning">{g.busySessionWarning}</p>
-                  <Button
-                    className={SMALL_BUTTON_CLASS}
-                    disabled={g.busy}
-                    onClick={g.replaceBusySession}
-                    size="sm"
-                    type="button"
-                    variant="outline"
-                  >
-                    End it and start here
-                  </Button>
-                </div>
-              )}
-              {g.generationMessage && (
-                <p className="text-[10px] text-success">{g.generationMessage}</p>
-              )}
-            </section>
-
             <AccordionSection
-              title="Randomization"
+              title="Scene randomization"
               summary={g.randomizationError ? 'Invalid range' : sourceSummary}
               summaryTone={g.randomizationError ? 'text-danger' : 'text-muted'}
-              sectionId="randomization"
+              sectionId="scene"
             >
               <div className="space-y-3 px-3 pb-3">
                 <div className="flex items-center gap-1.5">
@@ -514,6 +380,36 @@ export function GenerationPanel({
                   locked={g.isRecording}
                 />
                 <ExtraObjectList g={g} />
+                <RangeTable
+                  disabled={g.isRecording}
+                  rows={[
+                    {
+                      label: 'X (cm)',
+                      range: g.xRange,
+                      error: g.xError,
+                      onChange: g.setXRange,
+                    },
+                    {
+                      label: 'Y (cm)',
+                      range: g.yRange,
+                      error: g.yError,
+                      onChange: g.setYRange,
+                    },
+                    {
+                      label: 'Yaw (deg)',
+                      range: g.yawRange,
+                      error: g.yawError,
+                      onChange: g.setYawRange,
+                    },
+                    {
+                      label: 'Robot joints (deg)',
+                      range: g.robotRange,
+                      error: g.robotError,
+                      onChange: g.setRobotRange,
+                      hint: 'Offsets each arm joint (not the gripper) from its authored start pose. 0 to 0 keeps the authored pose.',
+                    },
+                  ]}
+                />
                 <button
                   type="button"
                   aria-expanded={showExactValues}
@@ -525,68 +421,161 @@ export function GenerationPanel({
                   />
                   Exact values
                 </button>
-                <RangeTable
-                  disabled={g.isRecording}
-                  rows={[
-                    ...(showExactValues
-                      ? [
-                          {
-                            label: 'X (cm)',
-                            range: g.xRange,
-                            error: g.xError,
-                            onChange: g.setXRange,
-                          },
-                          {
-                            label: 'Y (cm)',
-                            range: g.yRange,
-                            error: g.yError,
-                            onChange: g.setYRange,
-                          },
-                          {
-                            label: 'Yaw (deg)',
-                            range: g.yawRange,
-                            error: g.yawError,
-                            onChange: g.setYawRange,
-                          },
-                          ...g.extraObjects
-                            .filter((object) => !object.shareZone)
-                            .flatMap((object) =>
-                              (
-                                [
-                                  ['X (cm)', 'xRange'],
-                                  ['Y (cm)', 'yRange'],
-                                  ['Yaw (deg)', 'yawRange'],
-                                ] as const
-                              ).map(([label, key]) => ({
-                                label: `${object.body} ${label}`,
-                                hint: `${object.body} ${label}`,
-                                range: object[key],
-                                error: rangeError(`${object.body} ${label}`, object[key]),
-                                onChange: (range: RangeFields) =>
-                                  g.updateExtraObject(object.body, { [key]: range }),
-                              })),
-                            ),
-                        ]
-                      : []),
-                    {
-                      label: 'Robot joints (deg)',
-                      range: g.robotRange,
-                      error: g.robotError,
-                      onChange: g.setRobotRange,
-                      hint: 'Offsets each arm joint (not the gripper) from its authored start pose. 0 to 0 keeps the authored pose.',
-                    },
-                  ]}
-                />
-                <ModelRandomizationControls
-                  context="Generate"
-                  customRules={g.customModelRulesText}
-                  disabled={g.isRecording || g.busy}
-                  error={g.modelRulesError}
-                  onCustomRulesChange={g.setCustomModelRulesText}
-                  onPresetChange={g.setModelPreset}
-                  preset={g.modelPreset}
-                />
+                {showExactValues && (
+                  <RangeTable
+                    disabled={g.isRecording}
+                    rows={[
+                      {
+                        label: 'Roll (deg)',
+                        range: g.rollRange,
+                        error: g.rollError,
+                        onChange: g.setRollRange,
+                        hint: 'Tilt about the object’s own X axis, within ±90°. 0 to 0 keeps it upright. Poses that topple are redrawn.',
+                      },
+                      {
+                        label: 'Pitch (deg)',
+                        range: g.pitchRange,
+                        error: g.pitchError,
+                        onChange: g.setPitchRange,
+                        hint: 'Tilt about the object’s own Y axis, within ±90°. 0 to 0 keeps it upright. Poses that topple are redrawn.',
+                      },
+                      ...g.extraObjects
+                        .filter((object) => !object.shareZone)
+                        .flatMap((object) =>
+                          (
+                            [
+                              ['X (cm)', 'xRange'],
+                              ['Y (cm)', 'yRange'],
+                              ['Yaw (deg)', 'yawRange'],
+                              ['Roll (deg)', 'rollRange'],
+                              ['Pitch (deg)', 'pitchRange'],
+                            ] as const
+                          ).map(([label, key]) => {
+                            const range = object[key] ?? { min: '0', max: '0' };
+                            const tilt = key === 'rollRange' || key === 'pitchRange';
+                            return {
+                              label: `${object.body} ${label}`,
+                              hint: `${object.body} ${label}`,
+                              range,
+                              error: (tilt ? tiltRangeError : rangeError)(
+                                `${object.body} ${label}`,
+                                range,
+                              ),
+                              onChange: (next: RangeFields) =>
+                                g.updateExtraObject(object.body, { [key]: next }),
+                            };
+                          }),
+                        ),
+                    ]}
+                  />
+                )}
               </div>
+
+              <section
+                aria-label="Generate scenes"
+                className="space-y-2 border-t border-border px-3 py-3"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className={LABEL_CLASS}>Generate</h3>
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      aria-label="Scenes to generate"
+                      className="h-7 w-14 rounded border border-border bg-background px-1.5 text-[10px]"
+                      disabled={g.busy}
+                      max={MAX_SCENES_PER_GENERATE}
+                      min={1}
+                      onChange={(event) =>
+                        g.setSceneCount(clampSceneCount(event.target.valueAsNumber))
+                      }
+                      title="How many randomized scenes one click samples"
+                      type="number"
+                      value={g.sceneCount}
+                    />
+                    {g.generationProgress ? (
+                      <Button
+                        aria-label="Stop generating scenes"
+                        className={SMALL_BUTTON_CLASS}
+                        onClick={g.stopGeneratingScenes}
+                        size="sm"
+                        type="button"
+                        variant="outline"
+                      >
+                        <LoaderCircle className="animate-spin" />
+                        Stop {g.generationProgress}
+                      </Button>
+                    ) : (
+                      <Button
+                        aria-label="Generate scene"
+                        className={SMALL_BUTTON_CLASS}
+                        disabled={!g.canGenerate}
+                        onClick={() => void g.generateScene()}
+                        size="sm"
+                        title="Sample new randomized scenes"
+                        type="button"
+                      >
+                        {g.busy ? <LoaderCircle className="animate-spin" /> : <Sparkles />}
+                        {g.busy ? 'Generating' : 'Generate'}
+                      </Button>
+                    )}
+                  </div>
+                </div>
+                {g.generatedCountHint && (
+                  <p aria-label="Scene count hint" className="text-[10px] text-muted">
+                    {g.generatedCountHint}
+                  </p>
+                )}
+                {session?.carryOver && <CarryOverNotice carryOver={session.carryOver} />}
+                {g.sceneStates.length > 0 && (
+                  <>
+                    <div className="flex gap-1.5">
+                      <select
+                        id="generated-scene"
+                        aria-label="Generated scene"
+                        className={cn(SELECT_CLASS, 'flex-1')}
+                        disabled={g.isRecording || g.busy}
+                        value={session?.activeStateId}
+                        onChange={(event) => void g.selectGeneratedScene(event.target.value)}
+                      >
+                        {g.sceneStates.map((state) => (
+                          <option key={state.stateId} value={state.stateId}>
+                            {state.index === 0 ? `${state.stateId} · Original scene` : state.label}
+                            {state.origin ? ' · carried over' : ''}
+                          </option>
+                        ))}
+                      </select>
+                      {g.generatedStateCount > 0 && <CheckScenesButton g={g} />}
+                      <Button
+                        aria-label="Delete generated scene"
+                        className="size-7"
+                        disabled={
+                          g.isRecording || g.busy || !g.activeState || g.activeState.index === 0
+                        }
+                        onClick={() => {
+                          if (!g.activeState || g.activeState.index === 0) return;
+                          g.beginDeleteState({
+                            stateId: g.activeState.stateId,
+                            label: g.activeState.label,
+                          });
+                        }}
+                        size="icon"
+                        title="Delete generated scene"
+                        type="button"
+                        variant="outline"
+                      >
+                        <Trash2 />
+                      </Button>
+                    </div>
+                    <SampleValues state={g.activeState} />
+                    {g.generatedStateCount > 0 && <BulkSceneDeletion g={g} />}
+                    {g.generatedStateCount > 0 && <SceneCheck g={g} />}
+                  </>
+                )}
+                {problems.map((problem) => (
+                  <p key={problem} className="text-[10px] leading-relaxed text-warning">
+                    {problem}
+                  </p>
+                ))}
+              </section>
             </AccordionSection>
 
             <AccordionSection title="Episodes" summary={g.episodeSummary} sectionId="episodes">
@@ -610,14 +599,202 @@ export function GenerationPanel({
         onCancel={g.cancelDeleteState}
         onConfirm={() => void g.removeGeneratedScene()}
       />
+      <DeleteDialog
+        open={g.bulkDeleteTarget !== null}
+        itemName={
+          g.bulkDeleteTarget === 'all'
+            ? `all ${g.generatedStateCount} generated scenes`
+            : `${g.selectedStateIds.length} selected generated scene${g.selectedStateIds.length === 1 ? '' : 's'}`
+        }
+        itemType="generated scenes"
+        busy={g.busy}
+        onCancel={g.cancelBulkDelete}
+        onConfirm={() => void g.removeGeneratedScenes()}
+      />
     </Panel>
+  );
+}
+
+/** Multi-select and Clear all for generated scenes; the original scene is never listed. */
+function BulkSceneDeletion({ g }: { g: ReturnType<typeof useGenerationPanelState> }) {
+  const disabled = g.isRecording || g.busy;
+  const generated = g.sceneStates.filter((state) => state.index > 0);
+  const allSelected = generated.length > 0 && g.selectedStateIds.length === generated.length;
+  return (
+    <div className="space-y-1.5">
+      <div className="grid grid-cols-2 gap-1.5">
+        <Button
+          aria-label="Select generated scenes"
+          aria-pressed={g.bulkSelecting}
+          className={cn(SMALL_BUTTON_CLASS, 'w-full')}
+          disabled={disabled}
+          onClick={g.toggleBulkSelection}
+          size="sm"
+          type="button"
+          variant="outline"
+        >
+          {g.bulkSelecting ? <X /> : <SquareCheck />}
+          {g.bulkSelecting ? 'Cancel selection' : 'Select'}
+        </Button>
+        <Button
+          aria-label="Clear all generated scenes"
+          className={cn(SMALL_BUTTON_CLASS, 'w-full')}
+          disabled={disabled}
+          onClick={() => g.beginBulkDelete('all')}
+          size="sm"
+          title="Delete every generated scene; the original scene is kept"
+          type="button"
+          variant="outline"
+        >
+          <Trash2 />
+          Clear all generated
+        </Button>
+      </div>
+      {g.bulkSelecting && (
+        <fieldset
+          aria-label="Generated scenes to delete"
+          className="space-y-1 rounded border border-border p-1.5"
+        >
+          <label className="flex items-center gap-1.5 text-[10px] font-medium">
+            <input
+              aria-label="Select all generated scenes"
+              checked={allSelected}
+              disabled={disabled}
+              onChange={(event) => g.selectAllGeneratedScenes(event.target.checked)}
+              type="checkbox"
+            />
+            Select all
+          </label>
+          <div className="max-h-40 space-y-0.5 overflow-y-auto">
+            {generated.map((state) => (
+              <label key={state.stateId} className="flex items-center gap-1.5 text-[10px]">
+                <input
+                  checked={g.selectedStateIds.includes(state.stateId)}
+                  disabled={disabled}
+                  onChange={() => g.toggleStateSelected(state.stateId)}
+                  type="checkbox"
+                />
+                {state.label}
+              </label>
+            ))}
+          </div>
+          <Button
+            aria-label="Delete selected generated scenes"
+            className={SMALL_BUTTON_CLASS}
+            disabled={disabled || g.selectedStateIds.length === 0}
+            onClick={() => g.beginBulkDelete('selected')}
+            size="sm"
+            type="button"
+            variant="danger"
+          >
+            <Trash2 />
+            Delete selected ({g.selectedStateIds.length})
+          </Button>
+        </fieldset>
+      )}
+    </div>
   );
 }
 
 type Driver = 'browser' | 'external';
 
+/**
+ * Runs the SO-101 pick-and-place checks (overlap, reach, grasp, container) in the worker's
+ * separate check process with a per-scene time budget; Stop keeps the results so far. Sits beside
+ * the generated-scene picker.
+ */
+function CheckScenesButton({ g }: { g: ReturnType<typeof useGenerationPanelState> }) {
+  const progress = g.checkProgress;
+  return g.checkingScenes ? (
+    <Button
+      aria-label="Stop checking scenes"
+      className={SMALL_BUTTON_CLASS}
+      disabled={g.stoppingCheck}
+      onClick={() => void g.stopCheckingScenes()}
+      size="sm"
+      title="Stop the check; scenes checked so far keep their results"
+      type="button"
+      variant="outline"
+    >
+      <LoaderCircle className="animate-spin" />
+      {g.stoppingCheck ? 'Stopping' : 'Stop'}
+      {progress ? ` ${progress.checked}/${progress.total}` : ''}
+    </Button>
+  ) : (
+    <Button
+      aria-label="Check generated scenes"
+      className="size-7"
+      disabled={!g.canCheckScenes}
+      onClick={() => void g.checkScenes()}
+      size="icon"
+      title="Check every generated scene for overlaps, reach, grasp, and the container"
+      type="button"
+      variant="outline"
+    >
+      <ListChecks />
+    </Button>
+  );
+}
+
+/** Failing-scene actions and the results of the scene check. */
+function SceneCheck({ g }: { g: ReturnType<typeof useGenerationPanelState> }) {
+  const failing = g.sceneChecks.filter((check) => !check.ok);
+  return (
+    <div className="space-y-1.5">
+      {g.failingStateIds.length > 0 && (
+        <div className="flex flex-wrap gap-1.5">
+          <Button
+            aria-label="Select failing scenes"
+            className={SMALL_BUTTON_CLASS}
+            disabled={g.busy || g.isRecording}
+            onClick={g.selectFailingScenes}
+            size="sm"
+            type="button"
+            variant="outline"
+          >
+            Select failing
+          </Button>
+          <Button
+            aria-label="Replace failing scenes"
+            className={SMALL_BUTTON_CLASS}
+            disabled={!g.canGenerate || g.checkingScenes}
+            onClick={() => void g.replaceFailingScenes()}
+            size="sm"
+            title="Delete the failing scenes and generate the same number with the current settings"
+            type="button"
+            variant="outline"
+          >
+            <RotateCcw />
+            Replace failing ({g.failingStateIds.length})
+          </Button>
+        </div>
+      )}
+      {failing.length > 0 && (
+        <ul
+          aria-label="Scene check results"
+          className="max-h-32 space-y-0.5 overflow-y-auto text-[10px]"
+        >
+          {failing.map((check) => (
+            <li
+              key={check.stateId}
+              className={check.level === 'warning' ? 'text-warning' : 'text-danger'}
+              title={check.hint ?? undefined}
+            >
+              {check.label}: {check.message ?? check.reason ?? 'Failed.'}
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
 const DRIVER_KEY = 'simulation:driver-external';
-const DRIVER_SECTION_IDS = ['virtual-robot', 'virtual-cameras'] as const;
+const DRIVER_HINTS: Record<Driver, string> = {
+  browser: 'Play the scene here with the actuator sliders.',
+  external: 'A Python app, or policy drives a native worker.',
+};
+const VIRTUAL_DEVICE_IDS = ['virtual-robot', 'virtual-cameras'] as const;
 
 /** Who drives the robot: browser playback, or an external app with the virtual devices. */
 function DriverSection({
@@ -641,11 +818,19 @@ function DriverSection({
   );
 
   return (
-    <>
-      <DriverToggle
-        driver={driver}
-        onChange={(next) => setExpanded([DRIVER_KEY], next === 'external')}
-      />
+    <SharedAccordionSection
+      group="generate"
+      ids={GENERATE_SECTION_IDS}
+      sectionId="driver"
+      title="Driver"
+      aside={
+        <DriverToggle
+          driver={driver}
+          onChange={(next) => setExpanded([DRIVER_KEY], next === 'external')}
+        />
+      }
+    >
+      <p className="px-3 pb-2 text-[10px] leading-relaxed text-muted">{DRIVER_HINTS[driver]}</p>
       {driver === 'browser' ? (
         <SimulationPanel />
       ) : (
@@ -668,46 +853,35 @@ function DriverSection({
           </DriverAccordionSection>
         </VirtualSo101Provider>
       )}
-    </>
+    </SharedAccordionSection>
   );
 }
 
 function DriverToggle({ driver, onChange }: { driver: Driver; onChange: (next: Driver) => void }) {
-  const options: { value: Driver; label: string; hint: string }[] = [
-    { value: 'browser', label: 'Browser', hint: 'Play the scene here with the actuator sliders.' },
-    {
-      value: 'external',
-      label: 'External app',
-      hint: 'A Python app, or policy drives a native worker.',
-    },
+  const options: { value: Driver; label: string }[] = [
+    { value: 'browser', label: 'Browser' },
+    { value: 'external', label: 'External app' },
   ];
-  const active = options.find((option) => option.value === driver) ?? options[0];
   return (
-    <div className="space-y-1.5 border-b border-border px-3 py-3">
-      <div className="flex items-center justify-between gap-2">
-        <span className={LABEL_CLASS}>Driver</span>
-        <div
-          role="radiogroup"
-          aria-label="Driver"
-          className="flex items-center gap-0.5 rounded-md border border-border bg-surface-raised p-0.5"
+    <div
+      role="radiogroup"
+      aria-label="Driver"
+      className="flex shrink-0 items-center gap-0.5 rounded-md border border-border bg-surface-raised p-0.5"
+    >
+      {options.map((option) => (
+        <Button
+          key={option.value}
+          role="radio"
+          aria-checked={driver === option.value}
+          size="sm"
+          type="button"
+          variant={driver === option.value ? 'outline' : 'ghost'}
+          onClick={() => onChange(option.value)}
+          className={cn('h-6 px-2 text-[11px]', driver === option.value && 'text-accent')}
         >
-          {options.map((option) => (
-            <Button
-              key={option.value}
-              role="radio"
-              aria-checked={driver === option.value}
-              size="sm"
-              type="button"
-              variant={driver === option.value ? 'outline' : 'ghost'}
-              onClick={() => onChange(option.value)}
-              className={cn('h-6 px-2 text-[11px]', driver === option.value && 'text-accent')}
-            >
-              {option.label}
-            </Button>
-          ))}
-        </div>
-      </div>
-      <p className="text-[10px] leading-relaxed text-muted">{active.hint}</p>
+          {option.label}
+        </Button>
+      ))}
     </div>
   );
 }
@@ -719,14 +893,14 @@ function DriverAccordionSection({
   children,
 }: {
   title: string;
-  sectionId: (typeof DRIVER_SECTION_IDS)[number];
+  sectionId: (typeof VIRTUAL_DEVICE_IDS)[number];
   badge?: ReactNode;
   children: ReactNode;
 }) {
   return (
     <SharedAccordionSection
       group="simulation"
-      ids={DRIVER_SECTION_IDS}
+      ids={VIRTUAL_DEVICE_IDS}
       sectionId={sectionId}
       title={title}
       aside={badge}
@@ -742,54 +916,79 @@ function SampleValues({
 }: {
   state: ReturnType<typeof useGenerationPanelState>['activeState'];
 }) {
+  const [open, setOpen] = useState(false);
   if (!state) return null;
   const source = state.sourceRandomization;
   const robot = state.robotRandomization;
   return (
-    <>
-      {source && (
-        <dl className="grid grid-cols-3 gap-2 text-[9px] text-muted">
-          {(
-            [
-              ['X', 'cm'],
-              ['Y', 'cm'],
-              ['Yaw', 'deg'],
-            ] as const
-          ).map(([label, unit], index) => (
-            <div key={label}>
-              <dt>{label}</dt>
-              <dd className="text-foreground">
-                {source.values[index]?.toFixed(2)} {unit}
-              </dd>
-            </div>
-          ))}
-        </dl>
+    <div className="space-y-1.5">
+      <button
+        type="button"
+        aria-expanded={open}
+        className="flex items-center gap-1 text-[10px] text-muted hover:text-foreground"
+        onClick={() => setOpen((current) => !current)}
+      >
+        <ChevronRight className={cn('size-3 transition-transform', open && 'rotate-90')} />
+        Sample values
+      </button>
+      {open && (
+        <>
+          {source && (
+            <dl className="grid grid-cols-3 gap-2 text-[9px] text-muted">
+              {(
+                [
+                  ['X', 'cm'],
+                  ['Y', 'cm'],
+                  ['Yaw', 'deg'],
+                ] as const
+              ).map(([label, unit], index) => (
+                <div key={label}>
+                  <dt>{label}</dt>
+                  <dd className="text-foreground">
+                    {source.values[index]?.toFixed(2)} {unit}
+                  </dd>
+                </div>
+              ))}
+              {source.tiltDegrees && (
+                <div className="col-span-3" aria-label="Tilt">
+                  <dt className="inline">Roll / pitch </dt>
+                  <dd className="inline text-foreground">
+                    {source.tiltDegrees[0].toFixed(1)} / {source.tiltDegrees[1].toFixed(1)} deg
+                  </dd>
+                </div>
+              )}
+            </dl>
+          )}
+          {(state.objectRandomization?.length ?? 0) > 0 && (
+            <dl aria-label="Other object poses" className="space-y-0.5 text-[9px] text-muted">
+              {state.objectRandomization?.map((sample) => (
+                <div key={sample.target} className="flex justify-between gap-2">
+                  <dt className="truncate">{sample.target}</dt>
+                  <dd className="shrink-0 tabular-nums text-foreground">
+                    {sample.values[0]?.toFixed(2)}, {sample.values[1]?.toFixed(2)} cm ·{' '}
+                    {sample.values[2]?.toFixed(1)} deg
+                  </dd>
+                </div>
+              ))}
+            </dl>
+          )}
+          {robot?.names && (
+            <dl
+              aria-label="Robot start pose"
+              className="grid grid-cols-3 gap-2 text-[9px] text-muted"
+            >
+              {robot.names.map((name, index) => (
+                <div key={name} className="min-w-0">
+                  <dt className="truncate">{name}</dt>
+                  <dd className="text-foreground">{robot.values[index]?.toFixed(1)} deg</dd>
+                </div>
+              ))}
+            </dl>
+          )}
+          <ModelSampleList samples={state.modelRandomization ?? []} />
+        </>
       )}
-      {(state.objectRandomization?.length ?? 0) > 0 && (
-        <dl aria-label="Other object poses" className="space-y-0.5 text-[9px] text-muted">
-          {state.objectRandomization?.map((sample) => (
-            <div key={sample.target} className="flex justify-between gap-2">
-              <dt className="truncate">{sample.target}</dt>
-              <dd className="shrink-0 tabular-nums text-foreground">
-                {sample.values[0]?.toFixed(2)}, {sample.values[1]?.toFixed(2)} cm ·{' '}
-                {sample.values[2]?.toFixed(1)} deg
-              </dd>
-            </div>
-          ))}
-        </dl>
-      )}
-      {robot?.names && (
-        <dl aria-label="Robot start pose" className="grid grid-cols-3 gap-2 text-[9px] text-muted">
-          {robot.names.map((name, index) => (
-            <div key={name} className="min-w-0">
-              <dt className="truncate">{name}</dt>
-              <dd className="text-foreground">{robot.values[index]?.toFixed(1)} deg</dd>
-            </div>
-          ))}
-        </dl>
-      )}
-      <ModelSampleList samples={state.modelRandomization ?? []} />
-    </>
+    </div>
   );
 }
 

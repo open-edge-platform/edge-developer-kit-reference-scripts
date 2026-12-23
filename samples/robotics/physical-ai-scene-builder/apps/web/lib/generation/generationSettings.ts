@@ -27,6 +27,9 @@ export interface ExtraObjectSettings {
   xRange: RangeFields;
   yRange: RangeFields;
   yawRange: RangeFields;
+  /** Own-zone tilt; a shared-zone object uses the main object's roll and pitch. */
+  rollRange?: RangeFields;
+  pitchRange?: RangeFields;
 }
 
 export const MAX_EXTRA_OBJECTS = 15;
@@ -35,6 +38,9 @@ export interface GenerationSettings {
   xRange: RangeFields;
   yRange: RangeFields;
   yawRange: RangeFields;
+  /** Opt-in tilt of the randomized object about its own X (roll) and Y (pitch) axes, degrees. */
+  rollRange: RangeFields;
+  pitchRange: RangeFields;
   /** Robot start pose: each arm joint starts this many degrees from the authored pose. */
   robotRange: RangeFields;
   modelPreset: ModelRandomizationPreset;
@@ -46,6 +52,8 @@ export const DEFAULT_GENERATION_SETTINGS: GenerationSettings = {
   xRange: { min: '-2', max: '2' },
   yRange: { min: '-2', max: '2' },
   yawRange: { min: '0', max: '0' },
+  rollRange: { min: '0', max: '0' },
+  pitchRange: { min: '0', max: '0' },
   robotRange: { min: '-5', max: '5' },
   modelPreset: 'off',
   customModelRulesText: '[]',
@@ -90,6 +98,10 @@ function extraObjects(value: unknown): ExtraObjectSettings[] {
       xRange: rangeFields(stored.xRange, fallback.xRange),
       yRange: rangeFields(stored.yRange, fallback.yRange),
       yawRange: rangeFields(stored.yawRange, fallback.yawRange),
+      ...(stored.rollRange ? { rollRange: rangeFields(stored.rollRange, fallback.yawRange) } : {}),
+      ...(stored.pitchRange
+        ? { pitchRange: rangeFields(stored.pitchRange, fallback.yawRange) }
+        : {}),
     });
     if (objects.length >= MAX_EXTRA_OBJECTS) break;
   }
@@ -112,6 +124,8 @@ export function parseGenerationSettings(text: string | null): GenerationSettings
     xRange: rangeFields(stored.xRange, defaults.xRange),
     yRange: rangeFields(stored.yRange, defaults.yRange),
     yawRange: rangeFields(stored.yawRange, defaults.yawRange),
+    rollRange: rangeFields(stored.rollRange, defaults.rollRange),
+    pitchRange: rangeFields(stored.pitchRange, defaults.pitchRange),
     robotRange: rangeFields(stored.robotRange, defaults.robotRange),
     modelPreset: MODEL_RANDOMIZATION_PRESETS.includes(
       stored.modelPreset as ModelRandomizationPreset,

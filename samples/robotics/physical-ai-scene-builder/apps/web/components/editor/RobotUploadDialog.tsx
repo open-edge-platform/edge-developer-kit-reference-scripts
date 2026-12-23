@@ -77,7 +77,7 @@ export function RobotUploadDialog({
   const onDrop = (event: DragEvent<HTMLDivElement>) => {
     event.preventDefault();
     setDragging(false);
-    if (!isPending) void choose([...event.dataTransfer.files]);
+    if (!isPending) choose([...event.dataTransfer.files]).catch(() => undefined);
   };
   const error = selectionError ?? (importRobot.isError ? errorText(importRobot.error) : null);
 
@@ -177,7 +177,7 @@ export function RobotUploadDialog({
               onChange={(event) => {
                 const files = [...(event.currentTarget.files ?? [])];
                 event.currentTarget.value = '';
-                if (files.length) void choose(files);
+                if (files.length) choose(files).catch(() => undefined);
               }}
             />
           </div>

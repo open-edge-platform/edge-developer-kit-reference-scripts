@@ -26,7 +26,7 @@ from ..bindings import (
     resolve_body,
     site_position,
 )
-from ..overlaps import find_initial_overlaps
+from ..overlaps import ContactAllowance, find_initial_overlaps, without_allowed
 from .adapter import SO101
 from .controller import PickPlaceController, PickPlaceError, PickPlaceTask, PickPlaceTuning
 
@@ -39,10 +39,16 @@ class SceneIssue:
     level: Literal["error", "warning"]
     message: str
     hint: str = ""
+    # Typed cause for per-state preflight: initial_overlap, unreachable, grasp_blocked,
+    # container_unreachable, or None for scene-level problems.
+    reason: str | None = None
 
     def __str__(self) -> str:
         text = f"{self.level.upper()}: {self.message}"
         return f"{text}\n    → {self.hint}" if self.hint else text
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"level": self.level, "reason": self.reason, "message": self.message, "hint": self.hint}
 
 
 def _camera_issues(profile: Mapping[str, Any], require_cameras: bool) -> list[SceneIssue]:
@@ -71,6 +77,7 @@ def check_scene(
     tuning: PickPlaceTuning = PickPlaceTuning(),
     *,
     require_cameras: bool = True,
+    allowed_contacts: tuple[ContactAllowance, ...] = (),
 ) -> list[SceneIssue]:
     """Check robot bindings, task bodies, and cameras in the connected session's scene."""
     issues: list[SceneIssue] = []
@@ -125,15 +132,17 @@ def check_scene(
                     "Select the object in Build and enable its free joint (movable object).",
                 )
             )
-    issues.extend(overlap_issues(mujoco, model, client.local.data))
+    issues.extend(overlap_issues(mujoco, model, client.local.data, allowed_contacts))
     return issues
 
 
-def overlap_issues(mujoco: Any, model: Any, data: Any) -> list[SceneIssue]:
-    """Report movable objects that start inside other geometry in the given state."""
+def overlap_issues(
+    mujoco: Any, model: Any, data: Any, allowed_contacts: tuple[ContactAllowance, ...] = ()
+) -> list[SceneIssue]:
+    """Report movable objects that start inside other geometry, except allowed contact."""
     return [
-        SceneIssue("error", overlap.describe(), overlap.hint())
-        for overlap in find_initial_overlaps(mujoco, model, data)
+        SceneIssue("error", overlap.describe(), overlap.hint(), "initial_overlap")
+        for overlap in without_allowed(find_initial_overlaps(mujoco, model, data), allowed_contacts)
     ]
 
 
@@ -142,6 +151,8 @@ def check_reachability(
     mujoco: Any,
     task: PickPlaceTask = PickPlaceTask(),
     tuning: PickPlaceTuning = PickPlaceTuning(),
+    *,
+    allowed_contacts: tuple[ContactAllowance, ...] = (),
 ) -> SceneIssue | None:
     """Check for overlaps, then plan a grasp and a container approach from the current state.
 
@@ -149,7 +160,7 @@ def check_reachability(
     """
     model = client.local.model
     data = client.local.data
-    overlaps = overlap_issues(mujoco, model, data)
+    overlaps = overlap_issues(mujoco, model, data, allowed_contacts)
     if overlaps:
         return overlaps[0]
     try:
@@ -165,7 +176,7 @@ def check_reachability(
             if error.reason == "grasp_blocked"
             else "Move the object closer to the arm or reduce its randomization range."
         )
-        return SceneIssue("error", str(error), hint)
+        return SceneIssue("error", str(error), hint, error.reason)
     container_site = find_optional_site(mujoco, model, f"{controller.container_body}__generation_interior")
     container = site_position(mujoco, model, data, container_site)
     if container is None:
@@ -178,6 +189,7 @@ def check_reachability(
             "error",
             "The arm cannot reach above the container.",
             "Move the container closer to the arm.",
+            "container_unreachable",
         )
     return None
 

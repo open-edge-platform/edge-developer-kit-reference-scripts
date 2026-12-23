@@ -18,6 +18,8 @@ const EXAMPLE_SCRIPTS = [
   'physicalai_convert_to_openvino.py',
   'lerobot_evaluate_pi05.py',
   'lerobot_evaluate_act.py',
+  // Turns a LeRobot ACT pretrained_model into an OpenVINO package lerobot_evaluate_act.py loads.
+  'lerobot_convert_act_to_openvino.py',
 ] as const;
 
 export async function buildEvaluationExampleArchive(): Promise<Uint8Array<ArrayBuffer>> {

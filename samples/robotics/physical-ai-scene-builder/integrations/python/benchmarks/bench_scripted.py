@@ -118,6 +118,8 @@ def main(argv: list[str] | None = None) -> int:
                 *states,
                 "--workers",
                 str(arguments.workers),
+                "--task-prompt",
+                "benchmark",
                 "--report",
                 str(report_path),
             ]

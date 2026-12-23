@@ -54,6 +54,13 @@ MAX_RANDOMIZED_OBJECTS = 16
 # Additional objects draw from their own stream derived from the state seed, so adding objects
 # leaves the main object pose, model samples, and robot pose of existing seeds unchanged.
 OBJECT_STREAM_SALT = 0x0B1EC7
+# Tilt draws use their own stream, so enabling pitch/roll leaves existing seeds' other draws alone.
+TILT_STREAM_SALT = 0x7117
+OBJECT_TILT_STREAM_SALT = 0x7118
+# A tilted pose that settles more than this far from its draw toppled and is redrawn.
+TILT_STABILITY_DEGREES = 5.0
+MAX_TILT_DRAWS = 8
+MAX_TILT_DEGREES = 90.0
 
 
 class TeleoperationSessionError(RuntimeError):
@@ -232,7 +239,13 @@ def _range_value(value: Any, label: str) -> tuple[float, float]:
 GRIPPER_NAME_PATTERN = re.compile(r"gripper|jaw|finger", re.IGNORECASE)
 
 
-ObjectZone = tuple[str, tuple[float, float], tuple[float, float], tuple[float, float]]
+ObjectZone = tuple[
+    str,
+    tuple[float, float],
+    tuple[float, float],
+    tuple[float, float],
+    "tuple[tuple[float, float], tuple[float, float]] | None",
+]
 
 
 def _object_randomization_config(configuration: Mapping[str, Any], source_body: str) -> list[ObjectZone]:
@@ -264,6 +277,7 @@ def _object_randomization_config(configuration: Mapping[str, Any], source_body: 
                 _range_value(entry.get("xCm"), f"{label}.xCm"),
                 _range_value(entry.get("yCm"), f"{label}.yCm"),
                 _range_value(entry.get("yawDegrees"), f"{label}.yawDegrees"),
+                _tilt_ranges(entry, label),
             )
         )
     return zones
@@ -328,6 +342,38 @@ def _axis_quaternion(angle: float) -> np.ndarray:
     return np.asarray([math.cos(half_angle), 0.0, 0.0, math.sin(half_angle)], dtype=np.float64)
 
 
+def _tilt_quaternion(roll_degrees: float, pitch_degrees: float) -> np.ndarray:
+    """Pitch about the object's Y axis, then roll about its X axis (after yaw about Z)."""
+    pitch, roll = math.radians(pitch_degrees) / 2.0, math.radians(roll_degrees) / 2.0
+    return _multiply_quaternion(
+        np.asarray([math.cos(pitch), 0.0, math.sin(pitch), 0.0]),
+        np.asarray([math.cos(roll), math.sin(roll), 0.0, 0.0]),
+    )
+
+
+def _rotation_degrees(first: Sequence[float], second: Sequence[float]) -> float:
+    dot = abs(float(np.dot(np.asarray(first, dtype=np.float64), np.asarray(second, dtype=np.float64))))
+    norms = float(np.linalg.norm(first) * np.linalg.norm(second)) or 1.0
+    return math.degrees(2.0 * math.acos(min(1.0, dot / norms)))
+
+
+def _tilt_ranges(
+    configuration: Mapping[str, Any], label: str = "sourceRandomization"
+) -> tuple[tuple[float, float], tuple[float, float]] | None:
+    """Optional ``rollDegrees``/``pitchDegrees`` ranges; None when both are absent or zero."""
+    ranges = []
+    for key in ("rollDegrees", "pitchDegrees"):
+        value = configuration.get(key)
+        bounds = (0.0, 0.0) if value is None else _range_value(value, f"{label}.{key}")
+        if any(abs(bound) > MAX_TILT_DEGREES for bound in bounds):
+            raise TeleoperationStateError(
+                f"{label}.{key} must stay within ±{MAX_TILT_DEGREES:g} degrees."
+            )
+        ranges.append(bounds)
+    roll, pitch = ranges
+    return None if roll == (0.0, 0.0) and pitch == (0.0, 0.0) else (roll, pitch)
+
+
 def _multiply_quaternion(left: Sequence[float], right: Sequence[float]) -> np.ndarray:
     left_w, left_x, left_y, left_z = left
     right_w, right_x, right_y, right_z = right
@@ -355,6 +401,8 @@ class _PendingRecording:
     simulation_end_time: float
     recording_index: int
     attempt_seed: int
+    # Task text written on every frame (the dataset's language instruction).
+    task: str | None = None
     # Frame index -> stored simulation state for frames whose backdrop images render at save.
     deferred_states: dict[int, dict[str, Any]] = dataclass_field(default_factory=dict)
     # Frames recorded in deferred mode (constant; ``deferred_states`` shrinks as frames render).
@@ -369,7 +417,27 @@ class _PendingRecording:
             "stoppedAt": self.stopped_at,
             "simulationStartTime": self.simulation_start_time,
             "simulationEndTime": self.simulation_end_time,
+            **({"task": self.task} if self.task else {}),
         }
+
+
+MAX_TASK_PROMPT_CHARS = 500
+
+
+def require_task_prompt(value: Any) -> str:
+    """A recording's task text (the dataset's language instruction); a missing or blank one is an error."""
+    if value is None:
+        raise TeleoperationRecordingError("A task prompt is required to start a recording.")
+    if not isinstance(value, str):
+        raise TeleoperationRecordingError("The task prompt must be text.")
+    text = " ".join(value.split())
+    if not text:
+        raise TeleoperationRecordingError("A task prompt is required to start a recording.")
+    if len(text) > MAX_TASK_PROMPT_CHARS:
+        raise TeleoperationRecordingError(
+            f"The task prompt is longer than {MAX_TASK_PROMPT_CHARS} characters."
+        )
+    return text
 
 
 class TeleoperationSession:
@@ -499,6 +567,7 @@ class TeleoperationSession:
         self._recording_started_at: str | None = None
         self._recording_frames: list[EpisodeFrame] = []
         self._recording_attempt: dict[str, int] | None = None
+        self._recording_task: str | None = None
         self._planned_attempt: dict[str, int] | None = None
         self._pending_recording: _PendingRecording | None = None
         self.last_staged_episode: dict[str, Any] | None = None
@@ -889,7 +958,7 @@ class TeleoperationSession:
                     pre_action_observation.simulation_time,
                     pre_action_state,
                     self._action_vector(values),
-                    str(self.profile.get("name", "teleoperation")),
+                    self._recording_task or str(self.profile.get("name", "teleoperation")),
                     randomization=self._randomization_metadata(),
                     images=pre_action_observation.images if deferred_render_state is None else {},
                     metadata={
@@ -999,8 +1068,16 @@ class TeleoperationSession:
         self._interactive_directory = directory
         self._streamed_count = 0
 
-    def start_recording(self, client_id: str, lease_id: str | None = None, *, admin: bool = False) -> str:
+    def start_recording(
+        self,
+        client_id: str,
+        lease_id: str | None = None,
+        *,
+        admin: bool = False,
+        task: str | None = None,
+    ) -> str:
         self._require_control(client_id, lease_id, allow_admin=admin)
+        task = require_task_prompt(task)
         if self.recording:
             raise TeleoperationRecordingError("A recording is already active.")
         if self._pending_recording is not None:
@@ -1009,7 +1086,7 @@ class TeleoperationSession:
             if self._planned_attempt is None:
                 raise TeleoperationRecordingError("Read-only recordings need an attempt plan.")
             attempt, self._planned_attempt = self._planned_attempt, None
-            return self._start_recording_slot(attempt)
+            return self._start_recording_slot(attempt, task)
         recording_index = self.collection.claim_recording_index()
         # Every recording gets its own seed, even from the same state or after a restart, so a
         # scripted controller can vary each attempt instead of replaying an identical episode.
@@ -1017,14 +1094,16 @@ class TeleoperationSession:
             {
                 "recordingIndex": recording_index,
                 "attemptSeed": derive_seed(self._active_state.seed, recording_index),
-            }
+            },
+            task,
         )
 
-    def _start_recording_slot(self, attempt: Mapping[str, int]) -> str:
+    def _start_recording_slot(self, attempt: Mapping[str, int], task: str | None = None) -> str:
         episode_id = f"episode-{uuid.uuid4()}"
         if self._stream_recordings:
             self._open_interactive_stream(episode_id)
         self._recording_episode_id = episode_id
+        self._recording_task = task
         self._recording_started_at = _now()
         self._recording_start_simulation_time = self._last_observation.simulation_time
         self._recording_frames = []
@@ -1055,6 +1134,7 @@ class TeleoperationSession:
             simulation_end_time=self._last_observation.simulation_time,
             recording_index=attempt["recordingIndex"],
             attempt_seed=attempt["attemptSeed"],
+            task=self._recording_task,
             deferred_states=dict(self._recording_deferred_states),
             deferred_frame_count=len(self._recording_deferred_states),
         )
@@ -1289,6 +1369,8 @@ class TeleoperationSession:
         }
         if controller_metadata is not None:
             value["controller"] = controller_metadata
+        if pending.task:
+            value["task"] = pending.task
         if artifact_path is not None:
             value["artifactPath"] = str(artifact_path)
         if staged:
@@ -1405,6 +1487,34 @@ class TeleoperationSession:
             return episode_id
         raise TeleoperationRecordingError("No recording is active.")
 
+    def retry_recording(
+        self, client_id: str, lease_id: str | None = None, *, admin: bool = False
+    ) -> dict[str, Any]:
+        """Discard the unsaved attempt and restore the selected state for a fresh one.
+
+        Saved episodes are untouched. The robot and objects return to the state's initial
+        poses with its velocities and controls; the next recording starts from there.
+        """
+        self._require_control(client_id, lease_id, allow_admin=admin)
+        if self._backdrop_rendering:
+            raise TeleoperationRecordingError("Wait for the recording to finish rendering.")
+        discarded: str | None = None
+        if self.recording and self._recording_episode_id is not None:
+            discarded = self._recording_episode_id
+            self._abort_streamed_frames()
+            self._clear_recording()
+        elif self._pending_recording is not None:
+            discarded = self._pending_recording.episode_id
+            self._abort_streamed_frames()
+            self._pending_recording = None
+        self._select_state(self.active_state_id)
+        return {
+            "discardedEpisodeId": discarded,
+            "stateId": self.active_state_id,
+            "stateRevision": self._state_revision,
+            "stepId": self._step_id,
+        }
+
     def interrupt_recording(self) -> dict[str, Any] | None:
         if not self.recording or self._recording_episode_id is None:
             return None
@@ -1431,6 +1541,7 @@ class TeleoperationSession:
 
     def _clear_recording(self) -> None:
         self._recording_attempt = None
+        self._recording_task = None
         self._recording_episode_id = None
         self._recording_started_at = None
         self._recording_frames = []
@@ -1471,6 +1582,7 @@ class TeleoperationSession:
         x_range = _range_value(configuration.get("xCm"), "sourceRandomization.xCm")
         y_range = _range_value(configuration.get("yCm"), "sourceRandomization.yCm")
         yaw_range = _range_value(configuration.get("yawDegrees"), "sourceRandomization.yawDegrees")
+        tilt_ranges = _tilt_ranges(configuration)
         object_zones = _object_randomization_config(configuration, body)
         self._last_observation = self.environment.restore_state(
             self._base_state.qpos,
@@ -1503,15 +1615,23 @@ class TeleoperationSession:
         base_quaternion = self.environment.quaternion_from_rotation(self.environment.body_rotation(body))
         quaternion = _multiply_quaternion(base_quaternion, _axis_quaternion(math.radians(yaw_degrees)))
         position = base_position + np.asarray([x_cm / 100.0, y_cm / 100.0, 0.0], dtype=np.float64)
-        self.environment.set_body_pose(body, position, quaternion)
-        # The x/y move keeps the authored height: rest the object on whatever is below its new spot.
-        self.environment.rest_on_support(body)
+        tilt_degrees: list[float] | None = None
+        if tilt_ranges is None:
+            self.environment.set_body_pose(body, position, quaternion)
+            # The x/y move keeps the authored height: rest the object on whatever is below its new spot.
+            self.environment.rest_on_support(body)
+        else:
+            tilt_degrees = self._place_tilted(
+                body, position, quaternion, tilt_ranges, XorShift32(derive_seed(seed, TILT_STREAM_SALT))
+            )
         # The robot start pose continues the seeded stream after the object pose and model rules,
         # so existing seeds keep their object poses and appearance.
         try:
             object_samples = (
                 self._randomize_object_poses(
-                    object_zones, XorShift32(derive_seed(seed, OBJECT_STREAM_SALT))
+                    object_zones,
+                    XorShift32(derive_seed(seed, OBJECT_STREAM_SALT)),
+                    XorShift32(derive_seed(seed, OBJECT_TILT_STREAM_SALT)),
                 )
                 if object_zones
                 else []
@@ -1534,6 +1654,7 @@ class TeleoperationSession:
             source_randomization={
                 "target": body,
                 "values": [x_cm, y_cm, yaw_degrees],
+                **({"tiltDegrees": tilt_degrees} if tilt_degrees is not None else {}),
             },
             label=f"{self.profile.get('name', 'scene')} - state-{self.collection.next_state_index:06d}",
             model_randomization=[
@@ -1653,6 +1774,13 @@ class TeleoperationSession:
             base_position = self.environment.body_position(body)
             base_quaternion = self.environment.quaternion_from_rotation(self.environment.body_rotation(body))
             quaternion = _multiply_quaternion(base_quaternion, _axis_quaternion(math.radians(yaw_degrees)))
+            tilt = source.get("tiltDegrees")
+            if (
+                isinstance(tilt, Sequence)
+                and len(tilt) == 2
+                and all(isinstance(item, (int, float)) and math.isfinite(float(item)) for item in tilt)
+            ):
+                quaternion = _multiply_quaternion(quaternion, _tilt_quaternion(float(tilt[0]), float(tilt[1])))
             position = base_position + np.asarray([x_cm / 100.0, y_cm / 100.0, 0.0], dtype=np.float64)
             self.environment.set_body_pose(body, position, quaternion)
             self.environment.rest_on_support(body)
@@ -1709,8 +1837,10 @@ class TeleoperationSession:
             origin=origin,
         )
 
-    def _place_object(self, body: str, x_cm: float, y_cm: float, yaw_degrees: float) -> None:
-        """Offset ``body`` from its pose in the base state (its authored pose)."""
+    def _place_object(
+        self, body: str, x_cm: float, y_cm: float, yaw_degrees: float, tilt: Sequence[float] | None = None
+    ) -> np.ndarray:
+        """Offset ``body`` from its pose in the base state (its authored pose); returns its quaternion."""
         try:
             base_qpos = np.asarray(self._base_state.qpos, dtype=np.float64)
             body_index = self.environment.body_id(body)
@@ -1721,36 +1851,85 @@ class TeleoperationSession:
             base_position = base_qpos[address : address + 3]
             base_quaternion = base_qpos[address + 3 : address + 7]
             quaternion = _multiply_quaternion(base_quaternion, _axis_quaternion(math.radians(yaw_degrees)))
+            if tilt is not None:
+                quaternion = _multiply_quaternion(quaternion, _tilt_quaternion(float(tilt[0]), float(tilt[1])))
             position = base_position + np.asarray([x_cm / 100.0, y_cm / 100.0, 0.0], dtype=np.float64)
             self.environment.set_body_pose(body, position, quaternion)
+            return quaternion
         except (KeyError, ValueError, NativeEnvironmentError) as error:
             raise TeleoperationStateError(f"Object '{body}' is missing or not movable.") from error
 
+    def _place_tilted(
+        self,
+        body: str,
+        position: np.ndarray,
+        yawed: np.ndarray,
+        tilt_ranges: tuple[tuple[float, float], tuple[float, float]],
+        random: XorShift32,
+    ) -> list[float]:
+        """Draw roll/pitch, rest the object on its support, and keep the first draw that stays put.
+
+        Resting uses the tilted geometry, so the support height follows the rotated shape and the
+        object never starts inside its support. A draw that topples while settling is redrawn.
+        Returns ``[roll, pitch]`` in degrees.
+        """
+        (roll_range, pitch_range) = tilt_ranges
+        for _ in range(MAX_TILT_DRAWS):
+            roll = random.range(list(roll_range))
+            pitch = random.range(list(pitch_range))
+            drawn = _multiply_quaternion(yawed, _tilt_quaternion(roll, pitch))
+            self.environment.set_body_pose(body, position, drawn)
+            self.environment.rest_on_support(body)
+            settled = self.environment.quaternion_from_rotation(self.environment.body_rotation(body))
+            if _rotation_degrees(drawn, settled) <= TILT_STABILITY_DEGREES:
+                return [roll, pitch]
+        raise TeleoperationStateError(
+            f"'{body}' toppled in every tilted pose tried ({MAX_TILT_DRAWS} draws). Narrow the "
+            "pitch and roll ranges, or support the object so it can rest tilted."
+        )
+
     def _randomize_object_poses(
-        self, zones: Sequence[ObjectZone], random: XorShift32
+        self, zones: Sequence[ObjectZone], random: XorShift32, tilt_random: XorShift32 | None = None
     ) -> list[dict[str, Any]]:
         """Place each additional object in its zone, redrawing poses that overlap anything.
 
         An accepted pose then rests on the geometry below it (see ``rest_on_support``). Objects
         are placed in order, so a later object also avoids the ones placed before it (and
-        the main object). Contacts already present before placing are tolerated.
+        the main object). Contacts already present before placing are tolerated. A zone with a
+        tilt range draws roll/pitch from ``tilt_random`` (its own stream, so untilted zones keep
+        their draws) and also redraws poses that topple while settling.
         """
         samples: list[dict[str, Any]] = []
-        for body, x_range, y_range, yaw_range in zones:
+        for body, x_range, y_range, yaw_range, tilt_ranges in zones:
             allowed_contacts = self.environment.penetrating_contacts()
             for _ in range(OBJECT_POSE_MAX_DRAWS):
                 x_cm = random.range(list(x_range))
                 y_cm = random.range(list(y_range))
                 yaw_degrees = random.range(list(yaw_range))
-                self._place_object(body, x_cm, y_cm, yaw_degrees)
-                if self.environment.penetrating_contacts() <= allowed_contacts:
-                    self.environment.rest_on_support(body)
-                    samples.append({"target": body, "values": [x_cm, y_cm, yaw_degrees]})
-                    break
+                tilt: list[float] | None = None
+                if tilt_ranges is not None and tilt_random is not None:
+                    tilt = [tilt_random.range(list(tilt_ranges[0])), tilt_random.range(list(tilt_ranges[1]))]
+                drawn = self._place_object(body, x_cm, y_cm, yaw_degrees, tilt)
+                if tilt is not None:
+                    # A tilted corner at the authored height dips into the support; lift it out first.
+                    self.environment.drop_onto_support(body)
+                if not self.environment.penetrating_contacts() <= allowed_contacts:
+                    continue
+                self.environment.rest_on_support(body)
+                if tilt is not None:
+                    settled = self.environment.quaternion_from_rotation(self.environment.body_rotation(body))
+                    if _rotation_degrees(drawn, settled) > TILT_STABILITY_DEGREES:
+                        continue
+                sample: dict[str, Any] = {"target": body, "values": [x_cm, y_cm, yaw_degrees]}
+                if tilt is not None:
+                    sample["tiltDegrees"] = tilt
+                samples.append(sample)
+                break
             else:
                 raise TeleoperationStateError(
-                    f"No free spot was found for '{body}' in {OBJECT_POSE_MAX_DRAWS} draws; "
-                    "make its zone larger or randomize fewer objects."
+                    f"No free spot was found for '{body}' in {OBJECT_POSE_MAX_DRAWS} draws "
+                    "(clear of other objects and, when tilted, stable); make its zone larger, "
+                    "narrow its tilt, or randomize fewer objects."
                 )
         return samples
 
@@ -1773,12 +1952,22 @@ class TeleoperationSession:
             ):
                 raise TeleoperationStateError("Its object pose metadata is invalid.")
             x_cm, y_cm, yaw_degrees = (float(item) for item in values)
+            tilt = entry.get("tiltDegrees")
+            tilt = (
+                [float(tilt[0]), float(tilt[1])]
+                if isinstance(tilt, Sequence)
+                and len(tilt) == 2
+                and all(isinstance(item, (int, float)) and math.isfinite(float(item)) for item in tilt)
+                else None
+            )
             try:
-                self._place_object(body, x_cm, y_cm, yaw_degrees)
+                self._place_object(body, x_cm, y_cm, yaw_degrees, tilt)
                 self.environment.rest_on_support(body)
             except TeleoperationStateError as error:
                 raise TeleoperationStateError(f"Its object '{body}' is missing or no longer movable.") from error
-            samples.append({"target": body, "values": [x_cm, y_cm, yaw_degrees]})
+            samples.append(
+                {"target": body, "values": [x_cm, y_cm, yaw_degrees], **({"tiltDegrees": tilt} if tilt else {})}
+            )
         return samples
 
     def _robot_pose_joints(self, joints: Sequence[str] | None) -> list[str]:

@@ -8,7 +8,7 @@ import { bearerToken, checkMcpOrigin } from '@/lib/mcp/http';
 export const runtime = 'nodejs';
 
 /**
- * Lets an agent with a shell upload a LeRobot v3 recording (a zip as the raw request body) using
+ * Lets an agent with a shell upload a recording (a LeRobot v3 zip as the raw request body) using
  * its MCP token, because MCP tool arguments cannot carry files. Allowed while list_datasets is exposed.
  */
 export async function POST(request: Request) {
@@ -17,7 +17,7 @@ export async function POST(request: Request) {
   const editorToken = authenticateAgent(bearerToken(request));
   if (!editorToken) {
     return Response.json(
-      { error: 'Enable MCP in the scene editor and use its Bearer token.' },
+      { error: 'Turn MCP on in Scene Builder and use its Bearer token.' },
       { status: 401 },
     );
   }

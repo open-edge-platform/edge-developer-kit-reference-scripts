@@ -109,3 +109,38 @@ def find_initial_overlaps(
         InitialOverlap(body, other, depth, other_geom)
         for (body, other), (depth, other_geom) in sorted(deepest.items(), key=lambda item: -item[1][0])
     ]
+
+
+@dataclass(frozen=True)
+class ContactAllowance:
+    """Intended contact between two bodies (stacking, assembly) up to ``max_depth`` metres."""
+
+    first: str
+    second: str
+    max_depth: float
+
+    def allows(self, overlap: InitialOverlap) -> bool:
+        return {overlap.body, overlap.other} == {self.first, self.second} and overlap.depth <= self.max_depth
+
+
+def parse_contact_allowance(text: str) -> ContactAllowance:
+    """``BODY:OTHER`` or ``BODY:OTHER:MM`` (default 20 mm), as passed to ``--allow-contact``."""
+    parts = [part.strip() for part in text.split(":")]
+    if len(parts) not in (2, 3) or not parts[0] or not parts[1] or parts[0] == parts[1]:
+        raise ValueError(f"'{text}' is not BODY:OTHER or BODY:OTHER:MM.")
+    depth_mm = 20.0
+    if len(parts) == 3:
+        try:
+            depth_mm = float(parts[2])
+        except ValueError:
+            raise ValueError(f"'{parts[2]}' is not a depth in millimetres.") from None
+        if not 0 < depth_mm <= 200:
+            raise ValueError("The allowed contact depth must be between 0 and 200 mm.")
+    return ContactAllowance(parts[0], parts[1], depth_mm / 1000.0)
+
+
+def without_allowed(
+    overlaps: list[InitialOverlap], allowances: tuple[ContactAllowance, ...] | list[ContactAllowance]
+) -> list[InitialOverlap]:
+    """Overlaps that no allowance covers; deeper-than-allowed contact is still reported."""
+    return [overlap for overlap in overlaps if not any(rule.allows(overlap) for rule in allowances)]

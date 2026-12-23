@@ -3,7 +3,8 @@
 
 """Parallel batch Generate: deterministic attempt plans, a spawn worker pool, and ordered commit.
 
-The collection owner (the Generate worker or the headless CLI) reserves recording indices and
+The collection owner (``generate_dataset.py --workers`` on the client, or the headless CLI below)
+reserves recording indices and
 derives every attempt seed before any worker starts (:func:`build_batch_plan`), so results do not
 depend on the worker count. :class:`BatchRunner` runs attempts in spawned processes; each attempt
 writes a staged episode under ``dataset/staging/<jobId>/attempt-<planIndex>/``. :class:`BatchJob`
@@ -626,6 +627,8 @@ def idle_batch_status(cpus: int | None = None) -> dict[str, Any]:
         "saved": 0,
         "committed": 0,
         "failed": 0,
+        # Planned attempts that never ran because the batch was cancelled or failed.
+        "skipped": 0,
         "failuresByReason": {},
         "recordedFrames": 0,
         "framesPerSecond": 0.0,
@@ -698,6 +701,23 @@ class BatchJob:
     def request_cancel(self) -> None:
         self.status["cancelRequested"] = True
 
+    def outcome_summaries(self, limit: int | None = None) -> list[dict[str, Any]]:
+        """``{planIndex, stateId, status, reason, message}`` of resolved attempts, newest last."""
+        summaries = []
+        for plan_index in sorted(self._terminal)[-limit if limit else None :]:
+            outcome = self._terminal[plan_index]
+            attempt = self._attempts.get(plan_index)
+            summaries.append(
+                {
+                    "planIndex": plan_index,
+                    "stateId": attempt.state_id if attempt is not None else None,
+                    "status": outcome.status,
+                    "reason": outcome.reason,
+                    "message": outcome.message,
+                }
+            )
+        return summaries
+
     def _update(self) -> None:
         terminal = self._terminal.values()
         failures: dict[str, int] = {}
@@ -747,6 +767,7 @@ class BatchJob:
         else:
             self.status["status"] = "completed"
         self.status["etaSeconds"] = 0.0 if self.status["status"] == "completed" else None
+        self.status["skipped"] = max(0, len(self.plan) - len(self._terminal))
         shutil.rmtree(self.staging_root, ignore_errors=True)
         return dict(self.status)
 
@@ -774,6 +795,10 @@ class BatchWorkerContext:
     collection_id: str
     staging_root: str
     scene_manifest: Mapping[str, Any] = field(default_factory=dict)
+    # Instruction text for every recorded episode (required to record).
+    task_prompt: str | None = None
+    # Intended contact the overlap gate ignores (robots.overlaps.ContactAllowance values).
+    allowed_contacts: tuple[Any, ...] = ()
 
     @classmethod
     def for_scene(
@@ -784,6 +809,8 @@ class BatchWorkerContext:
         collection_dir: str | Path,
         collection_id: str,
         staging_root: str | Path,
+        task_prompt: str | None = None,
+        allowed_contacts: tuple[Any, ...] = (),
     ) -> BatchWorkerContext:
         bundle = scene.bundle
         return cls(
@@ -795,6 +822,8 @@ class BatchWorkerContext:
             collection_id=str(collection_id),
             staging_root=str(staging_root),
             scene_manifest=dict(bundle.manifest or {}),
+            task_prompt=task_prompt,
+            allowed_contacts=tuple(allowed_contacts),
         )
 
 
@@ -902,9 +931,17 @@ def run_so101_attempt(
 
             local.step = step_with_progress  # type: ignore[method-assign]
         task = PickPlaceTask.for_session(local)
+        local.task_prompt = context.task_prompt
         # Start and end at the rest pose, as serial recording does (generate_dataset.py).
         tuning = PickPlaceTuning(home_pose=REST_POSE_DEGREES)
-        outcome = record_episode(local, mujoco, task, tuning, state_id=attempt.state_id)
+        outcome = record_episode(
+            local,
+            mujoco,
+            task,
+            tuning,
+            state_id=attempt.state_id,
+            allowed_contacts=tuple(context.allowed_contacts),
+        )
         staged = session.last_staged_episode
         if not outcome.saved or staged is None:
             shutil.rmtree(staging, ignore_errors=True)
@@ -947,6 +984,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--states", nargs="*", help="State IDs to record (default: every state).")
     parser.add_argument("--episodes-per-state", type=int, default=1)
     parser.add_argument("--workers", type=int, default=physical_core_count())
+    parser.add_argument(
+        "--task-prompt",
+        required=True,
+        help='Instruction saved with every episode, e.g. "Put the yellow block into the box".',
+    )
     parser.add_argument("--report", type=Path, help="Write the final job report as JSON.")
     parser.add_argument(
         "--egl-devices",
@@ -976,12 +1018,213 @@ def _collection_id(arguments: argparse.Namespace, profile: Mapping[str, Any]) ->
     return collection_id
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def seed_local_collection(collection_dir: str | Path, collection: Mapping[str, Any]) -> None:
+    """Create (or extend) a local collection from the app's collection metadata.
+
+    A client-side batch records into its own directory: the states come from the app (the
+    ``collection`` of ``describe``) and the episodes stay local. The first run copies the states
+    with no episodes; a later run into the same directory adds states generated since then.
+    Recording indices continue after the app's, so attempt seeds do not repeat app recordings.
+    """
+    path = Path(collection_dir) / "collection.json"
+    source = json.loads(json.dumps(dict(collection)))
+    app_recording_index = source.get("nextRecordingIndex")
+    if not isinstance(app_recording_index, int) or isinstance(app_recording_index, bool):
+        app_recording_index = int(source.get("nextEpisodeIndex") or 0)
+    if not path.exists():
+        atomic_write_json(
+            path,
+            {**source, "episodes": [], "nextEpisodeIndex": 0, "nextRecordingIndex": app_recording_index},
+        )
+        return
+    try:
+        existing = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ValueError(f"Could not read {path}: {error}") from error
+    if not isinstance(existing, dict) or any(
+        existing.get(key) != source.get(key) for key in ("collectionId", "sceneId", "sceneFingerprint")
+    ):
+        raise ValueError(
+            f"{path.parent} holds a different collection or scene version; choose another output directory."
+        )
+    known = {state.get("stateId") for state in existing.get("states", []) if isinstance(state, Mapping)}
+    added = [state for state in source.get("states", []) if state.get("stateId") not in known]
+    local_recording_index = existing.get("nextRecordingIndex")
+    if not isinstance(local_recording_index, int) or isinstance(local_recording_index, bool):
+        local_recording_index = int(existing.get("nextEpisodeIndex") or 0)
+    if not added and local_recording_index >= app_recording_index:
+        return
+    existing["states"] = [*existing.get("states", []), *added]
+    existing["nextStateIndex"] = max(int(existing.get("nextStateIndex", 1)), int(source.get("nextStateIndex", 1)))
+    existing["nextRecordingIndex"] = max(local_recording_index, app_recording_index)
+    atomic_write_json(path, existing)
+
+
+def write_raw_dataset_metadata(collection_dir: str | Path, profile: Mapping[str, Any]) -> None:
+    """Write the files ``convert_to_lerobot.py --input <collection_dir>/dataset`` reads next to it."""
+    from .raw_dataset import RAW_DATASET_FORMAT, RAW_DATASET_FORMAT_VERSION
+
+    root = Path(collection_dir)
+    atomic_write_json(root / "profile.json", dict(profile))
+    atomic_write_json(
+        root / "raw-dataset.json",
+        {
+            "format": RAW_DATASET_FORMAT,
+            "version": RAW_DATASET_FORMAT_VERSION,
+            "collection": "collection.json",
+            "profile": "profile.json",
+            "episodes": "dataset/episodes",
+        },
+    )
+
+
+def run_local_batch(
+    scene: Any,
+    profile: Mapping[str, Any],
+    collection_dir: str | Path,
+    *,
+    collection_id: str,
+    state_ids: Sequence[str] | None = None,
+    episodes_per_state: int = 1,
+    workers: int = 1,
+    egl_devices: tuple[int, ...] = (),
+    task_prompt: str | None = None,
+    allowed_contacts: tuple[Any, ...] = (),
+    cancel_event: threading.Event | None = None,
+    on_status: Callable[[BatchJob], None] | None = None,
+    worker: Callable[..., Any] | None = None,
+    worker_arguments: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Run a deterministic batch on this machine and return the job report.
+
+    The caller owns ``collection_dir`` (it is locked for the run). Episodes are committed in plan
+    order into ``<collection_dir>/dataset``. Ctrl-C (on the main thread) or ``cancel_event``
+    cancels: in-flight attempts stop and only the resolved prefix is kept. ``on_status(job)`` runs
+    on the calling thread after every progress message and outcome. ``worker`` and
+    ``worker_arguments`` replace the SO-101 attempt (tests).
+    """
     from ..frame_clock import capture_fps_from_profile
-    from ..runtime import load_profile, load_scene
     from ..teleoperation.collection import TeleoperationCollectionStore
-    from ..teleoperation.session import TeleoperationSession, build_teleoperation_environment
+    from ..teleoperation.session import (
+        TeleoperationSession,
+        build_teleoperation_environment,
+        require_task_prompt,
+    )
     from .randomization import derive_seed
+
+    task_prompt = require_task_prompt(task_prompt)
+    if not isinstance(episodes_per_state, int) or episodes_per_state < 1:
+        raise ValueError("episodes_per_state must be positive.")
+    if not 1 <= workers <= cpu_count():
+        raise ValueError(f"workers must be between 1 and {cpu_count()}.")
+    profile = dict(profile)
+    collection_dir = Path(collection_dir)
+    dataset_root = collection_dir / "dataset"
+    with CollectionLock(collection_dir):
+        store = TeleoperationCollectionStore(
+            collection_dir,
+            collection_id=collection_id,
+            scene_id=str(profile["sceneId"]),
+            scene_fingerprint=str(profile["sceneFingerprint"]),
+        )
+        # Open the collection as the Generate worker does (base state, deletion recovery);
+        # the owner itself never renders, only the workers do.
+        environment = build_teleoperation_environment(scene, {**profile, "captureRgb": False})
+        try:
+            TeleoperationSession(
+                environment, profile, collection_dir, collection_id=collection_id, collection_store=store
+            )
+        finally:
+            environment.close()
+        cleanup_stale_staging(dataset_root)
+        known = {state.state_id: state for state in store.states}
+        selected = list(state_ids or sorted(known, key=lambda state_id: known[state_id].index))
+        missing = [state_id for state_id in selected if state_id not in known]
+        if missing:
+            raise ValueError(f"Unknown state(s): {', '.join(missing)}.")
+        plan = build_batch_plan(
+            selected,
+            episodes_per_state,
+            store.reserve_recording_indices(len(selected) * episodes_per_state),
+            lambda state_id, recording_index: derive_seed(known[state_id].seed, recording_index),
+        )
+        workers = min(workers, len(plan))
+        job = BatchJob(collection=store, plan=plan, dataset_root=dataset_root, workers=workers)
+        runner = BatchRunner(workers=workers, staging_root=dataset_root / "staging", job_id=job.job_id)
+        if worker is None:
+            worker = run_so101_attempt
+            worker_arguments = {
+                "context": BatchWorkerContext.for_scene(
+                    scene,
+                    profile,
+                    collection_dir=collection_dir,
+                    collection_id=collection_id,
+                    staging_root=runner.staging_root,
+                    task_prompt=task_prompt,
+                    allowed_contacts=allowed_contacts,
+                )
+            }
+        cancel = cancel_event or threading.Event()
+
+        def interrupt(*_args: Any) -> None:
+            cancel.set()
+            job.request_cancel()
+
+        previous_handler = None
+        if threading.current_thread() is threading.main_thread():
+            previous_handler = signal.signal(signal.SIGINT, interrupt)
+
+        def notify() -> None:
+            if cancel.is_set():
+                job.request_cancel()
+            if on_status is not None:
+                on_status(job)
+
+        def on_outcome(outcome: BatchOutcome) -> None:
+            job.resolve(outcome)
+            notify()
+
+        def on_progress(value: BatchProgress) -> None:
+            job.progress(value)
+            notify()
+
+        result: BatchResult | None = None
+        error: str | None = None
+        try:
+            notify()
+            result = runner.run(
+                plan,
+                worker,
+                worker_arguments=worker_arguments or {},
+                cancel_event=cancel,
+                on_progress=on_progress,
+                on_outcome=on_outcome,
+                egl_devices=egl_devices,
+            )
+        except Exception as failure:  # noqa: BLE001 - reported in the job status and report.
+            error = f"{type(failure).__name__}: {failure}"
+        finally:
+            if previous_handler is not None:
+                signal.signal(signal.SIGINT, previous_handler)
+            job.finish(result, error=error)
+        JSONNPZStagingWriter(dataset_root, video_fps=capture_fps_from_profile(profile)).finalize(
+            {
+                "version": 1,
+                "kind": "teleoperation",
+                "collectionId": collection_id,
+                "sceneId": store.scene_id,
+                "sceneFingerprint": store.scene_fingerprint,
+                "profile": profile,
+                "collection": store.to_dict(),
+            }
+        )
+        if on_status is not None:
+            on_status(job)
+        return job.report(result)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    from ..runtime import load_profile, load_scene
 
     arguments = build_parser().parse_args(argv)
     if arguments.episodes_per_state < 1:
@@ -994,102 +1237,40 @@ def main(argv: Sequence[str] | None = None) -> int:
         raise SystemExit(f"--egl-devices: {error}") from error
     profile = load_profile(arguments.profile)
     collection_id = _collection_id(arguments, profile)
-    collection_dir = Path(arguments.collection_dir)
-    dataset_root = collection_dir / "dataset"
     scene = load_scene(arguments.scene_bundle)
+
+    def report_progress(job: BatchJob) -> None:
+        status = job.status
+        print(
+            f"\r{status['resolved']}/{status['total']} resolved, {status['committed']} saved, "
+            f"{status['failed']} failed, {status['framesPerSecond']:.0f} frames/s",
+            end="",
+            file=sys.stderr,
+            flush=True,
+        )
+
     try:
-        with CollectionLock(collection_dir):
-            store = TeleoperationCollectionStore(
-                collection_dir,
-                collection_id=collection_id,
-                scene_id=str(profile["sceneId"]),
-                scene_fingerprint=str(profile["sceneFingerprint"]),
-            )
-            # Open the collection as the Generate worker does (base state, deletion recovery);
-            # the owner itself never renders, only the workers do.
-            environment = build_teleoperation_environment(scene, {**profile, "captureRgb": False})
-            try:
-                TeleoperationSession(
-                    environment, profile, collection_dir, collection_id=collection_id, collection_store=store
-                )
-            finally:
-                environment.close()
-            cleanup_stale_staging(dataset_root)
-            known = {state.state_id: state for state in store.states}
-            state_ids = list(arguments.states or known)
-            missing = [state_id for state_id in state_ids if state_id not in known]
-            if missing:
-                raise SystemExit(f"Unknown state(s): {', '.join(missing)}.")
-            plan = build_batch_plan(
-                state_ids,
-                arguments.episodes_per_state,
-                store.reserve_recording_indices(len(state_ids) * arguments.episodes_per_state),
-                lambda state_id, recording_index: derive_seed(known[state_id].seed, recording_index),
-            )
-            workers = min(arguments.workers, len(plan))
-            job = BatchJob(collection=store, plan=plan, dataset_root=dataset_root, workers=workers)
-            runner = BatchRunner(workers=workers, staging_root=dataset_root / "staging", job_id=job.job_id)
-            context = BatchWorkerContext.for_scene(
+        try:
+            report = run_local_batch(
                 scene,
                 profile,
-                collection_dir=collection_dir,
+                arguments.collection_dir,
                 collection_id=collection_id,
-                staging_root=runner.staging_root,
+                state_ids=arguments.states or None,
+                episodes_per_state=arguments.episodes_per_state,
+                workers=arguments.workers,
+                egl_devices=egl_devices,
+                task_prompt=arguments.task_prompt,
+                on_status=report_progress,
             )
-            cancel = threading.Event()
-            previous_handler = signal.signal(signal.SIGINT, lambda *_args: (cancel.set(), job.request_cancel()))
-
-            def report_progress(_value: Any) -> None:
-                status = job.status
-                print(
-                    f"\r{status['resolved']}/{status['total']} resolved, {status['committed']} saved, "
-                    f"{status['failed']} failed, {status['framesPerSecond']:.0f} frames/s",
-                    end="",
-                    file=sys.stderr,
-                    flush=True,
-                )
-
-            def on_outcome(outcome: BatchOutcome) -> None:
-                job.resolve(outcome)
-                report_progress(outcome)
-
-            def on_progress(value: BatchProgress) -> None:
-                job.progress(value)
-
-            result: BatchResult | None = None
-            error: str | None = None
-            try:
-                result = runner.run(
-                    plan,
-                    run_so101_attempt,
-                    worker_arguments={"context": context},
-                    cancel_event=cancel,
-                    on_progress=on_progress,
-                    on_outcome=on_outcome,
-                    egl_devices=egl_devices,
-                )
-            except Exception as failure:  # noqa: BLE001 - reported in the job status and report.
-                error = f"{type(failure).__name__}: {failure}"
-            finally:
-                signal.signal(signal.SIGINT, previous_handler)
-                job.finish(result, error=error)
-                print(file=sys.stderr)
-            JSONNPZStagingWriter(dataset_root, video_fps=capture_fps_from_profile(profile)).finalize(
-                {
-                    "version": 1,
-                    "kind": "teleoperation",
-                    "collectionId": collection_id,
-                    "sceneId": store.scene_id,
-                    "sceneFingerprint": store.scene_fingerprint,
-                    "profile": profile,
-                    "collection": store.to_dict(),
-                }
-            )
-            report = job.report(result)
-            if arguments.report:
-                atomic_write_json(arguments.report, report)
-            print(json.dumps(dict(job.status)))
-            return 0 if job.status["status"] == "completed" else 1
+        except (RuntimeError, ValueError) as error:
+            raise SystemExit(str(error)) from error
+        print(file=sys.stderr)
+        if arguments.report:
+            atomic_write_json(arguments.report, report)
+        status = {key: value for key, value in report.items() if key not in {"plan", "outcomes", "committedEpisodes"}}
+        print(json.dumps(status))
+        return 0 if status["status"] == "completed" else 1
     finally:
         scene.bundle.close()
 

@@ -14,11 +14,34 @@ import {
   insertPrimitiveObject,
   insertTable,
   isSplatBackdropNode,
+  quaternionForDirection,
   resizeContainer,
   robotInstancePrefixForNode,
   setNodeAttribute,
 } from '../editor/document';
 import type { SceneOperation } from './contracts';
+
+/** Size values each primitive shape needs, as MuJoCo reads them. */
+const SIZE_COUNTS = { sphere: 1, cylinder: 2, capsule: 2, box: 3, ellipsoid: 3 } as const;
+
+/** Attributes set_attribute may change on each node kind; others fail to compile or do nothing. */
+const ATTRIBUTES_BY_KIND: Record<string, readonly string[]> = {
+  body: ['pos', 'quat', 'euler'],
+  geom: ['pos', 'quat', 'euler', 'size', 'rgba', 'mass', 'friction'],
+  camera: ['pos', 'quat', 'euler', 'fovy', 'resolution'],
+  light: ['pos', 'dir', 'diffuse', 'specular'],
+  site: ['pos', 'quat', 'euler', 'size', 'rgba'],
+};
+
+function setCameraResolution(xml: string, name: string, resolution: readonly [number, number]) {
+  const document = new DOMParser().parseFromString(xml, 'application/xml');
+  const camera = [...document.getElementsByTagName('camera')].find(
+    (element) => element.getAttribute('name') === name,
+  );
+  if (!camera) return xml;
+  camera.setAttribute('resolution', `${resolution[0]} ${resolution[1]}`);
+  return new XMLSerializer().serializeToString(document);
+}
 
 export function applySceneOperations(
   xml: string,
@@ -39,9 +62,21 @@ export function applySceneOperations(
           `"${operation.name}" is not a container from add_container, or the new size is invalid.`,
         );
     } else if (operation.type === 'add_primitive') {
-      next = insertPrimitiveObject(candidate, { ...operation, type: operation.shape })?.xml ?? null;
+      const needed = SIZE_COUNTS[operation.shape];
+      if (operation.size.length < needed) {
+        throw new Error(
+          `A ${operation.shape} needs ${needed} size value${needed > 1 ? 's' : ''} (got ${operation.size.length}).`,
+        );
+      }
+      const size = [0, 1, 2].map((axis) => operation.size[axis] ?? 0) as [number, number, number];
+      next =
+        insertPrimitiveObject(candidate, { ...operation, size, type: operation.shape })?.xml ??
+        null;
     } else if (operation.type === 'add_camera') {
-      next = insertCamera(candidate, operation)?.xml ?? null;
+      const inserted = insertCamera(candidate, operation);
+      next = inserted
+        ? setCameraResolution(inserted.xml, inserted.nodeName, operation.resolution)
+        : null;
     } else if (operation.type === 'aim_camera') {
       const document = new DOMParser().parseFromString(candidate, 'application/xml');
       const cameras = [...document.getElementsByTagName('camera')].filter(
@@ -72,12 +107,18 @@ export function applySceneOperations(
       );
       if (bodies.length !== 1)
         throw new Error(`Camera parent "${parent.name}" no longer exists uniquely in this batch.`);
-      next =
-        insertMountedCamera(candidate, {
-          ...operation,
-          parent,
-          rotation: operation.quaternion,
-        })?.xml ?? null;
+      if (operation.target && operation.quaternion) {
+        throw new Error('Give target or quaternion for a mounted camera, not both.');
+      }
+      const rotation =
+        operation.quaternion ??
+        (operation.target
+          ? quaternionForDirection(operation.position, operation.target)
+          : ([1, 0, 0, 0] as const));
+      const inserted = insertMountedCamera(candidate, { ...operation, parent, rotation });
+      next = inserted
+        ? setCameraResolution(inserted.xml, inserted.nodeName, operation.resolution)
+        : null;
     } else if (operation.type === 'add_light') {
       next = insertLight(candidate, { ...operation, type: operation.lightType })?.xml ?? null;
     } else {
@@ -101,6 +142,12 @@ export function applySceneOperations(
         );
       }
       if (operation.type === 'set_attribute') {
+        const allowed = ATTRIBUTES_BY_KIND[node.kind] ?? [];
+        if (!allowed.includes(operation.attribute)) {
+          throw new Error(
+            `A ${node.kind} has no '${operation.attribute}' to set; use one of ${allowed.join(', ')}${node.kind === 'body' ? ' (mass is on its geoms, or use set_object_physics)' : ''}.`,
+          );
+        }
         next = setNodeAttribute(
           candidate,
           node,
@@ -114,7 +161,7 @@ export function applySceneOperations(
         next =
           operation.type === 'delete_node'
             ? deleteNode(candidate, node)
-            : duplicateNode(candidate, node);
+            : duplicateNode(candidate, node, operation.offset);
       }
     }
     if (!next)

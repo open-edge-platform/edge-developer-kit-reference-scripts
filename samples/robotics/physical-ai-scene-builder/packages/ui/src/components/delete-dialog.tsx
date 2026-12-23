@@ -12,7 +12,14 @@ export interface DeleteDialogProps {
   open: boolean;
   itemName: string;
   itemType:
-    'project' | 'scene' | 'checkpoint' | 'episode' | 'export' | 'generated scene' | 'scene version';
+    | 'project'
+    | 'scene'
+    | 'checkpoint'
+    | 'episode'
+    | 'export'
+    | 'generated scene'
+    | 'generated scenes'
+    | 'scene version';
   busy?: boolean;
   onCancel: () => void;
   onConfirm: () => void;
@@ -33,7 +40,9 @@ export function DeleteDialog({
         ? `This permanently deletes "${itemName}", its unshared private uploads, recordings, and generated datasets.`
         : itemType === 'scene version'
           ? `This permanently deletes the ${itemName}: its generated scenes and recorded episodes.`
-          : `This permanently deletes "${itemName}".`;
+          : itemType === 'generated scenes'
+            ? `This permanently deletes ${itemName}. The original scene and scenes with recorded episodes are kept.`
+            : `This permanently deletes "${itemName}".`;
 
   return (
     <Dialog open={open} title={`Delete ${itemType}?`} description={description} onClose={onCancel}>

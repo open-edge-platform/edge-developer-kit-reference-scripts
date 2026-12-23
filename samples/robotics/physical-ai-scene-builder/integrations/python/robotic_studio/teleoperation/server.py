@@ -6,29 +6,17 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import math
 import os
-import threading
 import time
 from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import Any
 
 import numpy as np
 
-from ..generation.batch import (
-    BatchJob,
-    BatchRunner,
-    BatchWorkerContext,
-    CollectionLock,
-    build_batch_plan,
-    cleanup_stale_staging,
-    cpu_count,
-    idle_batch_status as _idle_batch_status,
-    run_so101_attempt,
-)
+from ..generation.batch import cpu_count, idle_batch_status as _idle_batch_status
 from ..generation.native_env import NativeActionError
-from ..generation.randomization import derive_seed
 from ..zmq_transport import receive_request
 from ..evaluation.server import EvaluationServer, _error as evaluation_error
 from ..evaluation.session import EvaluationSession, EvaluationSessionError
@@ -41,6 +29,30 @@ from .session import (
     TeleoperationStateDeletionError,
     TeleoperationStateError,
 )
+from ..robots.overlaps import ContactAllowance
+
+
+def _batch_allowed_contacts(value: Any) -> tuple[ContactAllowance, ...]:
+    """``allowedContacts``: ``[{"first", "second", "maxDepth"}]`` (metres), as the script sends."""
+    if value is None:
+        return ()
+    if not isinstance(value, list) or len(value) > 64:
+        raise TeleoperationTransportError("allowedContacts must be an array of at most 64 pairs.")
+    allowances: list[ContactAllowance] = []
+    for item in value:
+        depth = item.get("maxDepth") if isinstance(item, Mapping) else None
+        if (
+            not isinstance(item, Mapping)
+            or not all(isinstance(item.get(key), str) and item.get(key) for key in ("first", "second"))
+            or not isinstance(depth, (int, float))
+            or isinstance(depth, bool)
+            or not 0 < float(depth) <= 0.2
+        ):
+            raise TeleoperationTransportError(
+                "Each allowedContacts entry needs first, second, and maxDepth (0 to 0.2 m)."
+            )
+        allowances.append(ContactAllowance(item["first"], item["second"], float(depth)))
+    return tuple(allowances)
 
 
 class TeleoperationTransportError(RuntimeError):
@@ -56,24 +68,6 @@ class TeleoperationCommandRejected(TeleoperationSessionError):
 
 
 _BROWSER_STREAM_ATTACHMENT_KINDS = frozenset({"qpos", "qvel", "ctrl"})
-# Commands rejected with BATCH_ACTIVE while a batch job owns the collection.
-_BATCH_BLOCKED_COMMANDS = frozenset(
-    {
-        "acquire",
-        "step",
-        "reset",
-        "record.start",
-        "record.stop",
-        "record.save",
-        "record.discard",
-        "episode.update",
-        "episode.delete",
-        "state.append",
-        "states.import",
-        "state.select",
-        "state.delete",
-    }
-)
 # Commands rejected with SAVE_IN_PROGRESS while record.save encodes off the event loop.
 _SAVE_BLOCKED_COMMANDS = frozenset(
     {
@@ -81,22 +75,25 @@ _SAVE_BLOCKED_COMMANDS = frozenset(
         "record.stop",
         "record.save",
         "record.discard",
+        "record.retry",
         "episode.update",
         "episode.delete",
         "state.append",
         "states.import",
         "state.select",
         "state.delete",
-        "batch.start",
     }
 )
 # Commands the Node administrator may send without a lease.
 _ADMIN_COMMANDS = frozenset(
     {
+        "states.check",
+        "states.check.cancel",
         "record.start",
         "record.stop",
         "record.save",
         "record.discard",
+        "record.retry",
         "episode.update",
         "episode.delete",
         "state.append",
@@ -104,19 +101,105 @@ _ADMIN_COMMANDS = frozenset(
         "state.select",
         "state.delete",
         "session.shutdown",
-        "batch.start",
-        "batch.cancel",
         "evaluation.configure",
         "stream.stop",
     }
 )
-BATCH_CONTROLLERS = frozenset({"so101-pick-place"})
-MAX_BATCH_EPISODES_PER_STATE = 1_000
 BATCH_STATUS_PUBLISH_INTERVAL_SECONDS = 0.5
+_BATCH_REPORT_STATUSES = frozenset({"running", "completed", "cancelled", "failed"})
+_BATCH_REPORT_COUNTERS = (
+    "total",
+    "resolved",
+    "saved",
+    "committed",
+    "failed",
+    "skipped",
+    "recordedFrames",
+    "workerCount",
+    "crashes",
+    "episodesPerState",
+    "stateCount",
+)
+MAX_BATCH_REPORT_OUTCOMES = 200
 # Previews are throttled to streamHz; allow some scheduling jitter so a tick is not skipped.
 PREVIEW_INTERVAL_TOLERANCE = 0.9
 
-BatchWorkerFactory = Callable[[Path], tuple[Callable[..., Any], Mapping[str, Any]]]
+
+def _bounded_text(value: Any, label: str, limit: int) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise TeleoperationTransportError(f"{label} must be a string.")
+    return value[:limit]
+
+
+def _reported_batch_status(value: Any, client_id: str) -> dict[str, Any]:
+    """Validate a client's ``batch.report`` status; only known, bounded fields are kept."""
+    if not isinstance(value, Mapping):
+        raise TeleoperationTransportError("batch must be an object.")
+    job_id = value.get("jobId")
+    if not isinstance(job_id, str) or not 0 < len(job_id) <= 128:
+        raise TeleoperationTransportError("batch.jobId must be a non-empty string of at most 128 characters.")
+    status = value.get("status")
+    if status not in _BATCH_REPORT_STATUSES:
+        raise TeleoperationTransportError("batch.status must be running, completed, cancelled, or failed.")
+    report: dict[str, Any] = {
+        **_idle_batch_status(),
+        "jobId": job_id,
+        "status": status,
+        "skipped": 0,
+        "source": "client",
+        "reportedBy": client_id,
+        "updatedAt": datetime.now(timezone.utc).isoformat(),
+    }
+    for key in _BATCH_REPORT_COUNTERS:
+        number = value.get(key, 0)
+        if not isinstance(number, int) or isinstance(number, bool) or not 0 <= number <= 1_000_000_000:
+            raise TeleoperationTransportError(f"batch.{key} must be a non-negative integer.")
+        report[key] = number
+    for key in ("framesPerSecond", "etaSeconds"):
+        number = value.get(key, 0.0 if key == "framesPerSecond" else None)
+        if number is None and key == "etaSeconds":
+            report[key] = None
+            continue
+        if (
+            not isinstance(number, (int, float))
+            or isinstance(number, bool)
+            or not math.isfinite(number)
+            or number < 0
+        ):
+            raise TeleoperationTransportError(f"batch.{key} must be a non-negative number.")
+        report[key] = float(number)
+    failures = value.get("failuresByReason", {})
+    if not isinstance(failures, Mapping) or len(failures) > 64:
+        raise TeleoperationTransportError("batch.failuresByReason must be an object with at most 64 reasons.")
+    report["failuresByReason"] = {}
+    for reason, count in failures.items():
+        if not isinstance(reason, str) or not isinstance(count, int) or isinstance(count, bool) or count < 0:
+            raise TeleoperationTransportError("batch.failuresByReason maps reasons to counts.")
+        report["failuresByReason"][reason[:64]] = count
+    outcomes = value.get("outcomes", [])
+    if not isinstance(outcomes, list):
+        raise TeleoperationTransportError("batch.outcomes must be an array.")
+    report["outcomes"] = []
+    for outcome in outcomes[-MAX_BATCH_REPORT_OUTCOMES:]:
+        plan_index = outcome.get("planIndex") if isinstance(outcome, Mapping) else None
+        if not isinstance(plan_index, int) or isinstance(plan_index, bool) or plan_index < 0:
+            raise TeleoperationTransportError("Each batch outcome needs a non-negative planIndex.")
+        report["outcomes"].append(
+            {
+                "planIndex": plan_index,
+                "stateId": _bounded_text(outcome.get("stateId"), "stateId", 128),
+                "status": _bounded_text(outcome.get("status"), "status", 32),
+                "reason": _bounded_text(outcome.get("reason"), "reason", 64),
+                "message": _bounded_text(outcome.get("message"), "message", 500),
+            }
+        )
+    for key, limit in (("error", 2_000), ("output", 1_024)):
+        text = _bounded_text(value.get(key), key, limit)
+        if text:
+            report[key] = text
+    return report
 
 
 def _json(value: Any) -> bytes:
@@ -216,15 +299,12 @@ class TeleoperationServer:
         control_port: int = 0,
         publisher_port: int = 0,
         stream_port: int = 0,
-        collection_lock: Any | None = None,
-        batch_worker_factory: BatchWorkerFactory | None = None,
+        state_check_target: Callable[..., None] | None = None,
     ) -> None:
         """Create the worker transport.
 
-        ``collection_lock`` is the owner's already-held collection lock (the worker CLI takes it
-        at startup); without it, ``batch.start`` takes the lock for the duration of the job.
-        ``batch_worker_factory(job_staging_root)`` returns the picklable attempt function and its
-        keyword arguments (default: the SO-101 pick-and-place attempt on the session's scene).
+        ``state_check_target`` replaces the Check scenes child entry point (tests); see
+        :class:`robotic_studio.robots.so101.state_check.StateCheckJob`.
         """
         if host not in {"127.0.0.1", "localhost", "::1"}:
             raise ValueError("Teleoperation transport must bind to loopback.")
@@ -252,11 +332,9 @@ class TeleoperationServer:
         self._identity_clients: dict[bytes, str] = {}
         self._background_requests: set[asyncio.Task[None]] = set()
         self._save_in_progress = False
-        self._collection_lock = collection_lock
-        self._batch_worker_factory = batch_worker_factory
-        self._batch_task: asyncio.Task[None] | None = None
-        self._batch_cancel_event = threading.Event()
-        self._batch_job: Any = None
+        self._state_check_target = state_check_target
+        self._state_check: Any = None
+        # Batches run in the client (generate_dataset.py --workers); this is its last report.
         self._batch_status: dict[str, Any] = _idle_batch_status()
         self._batch_status_published_at = 0.0
         self._latest_stream: tuple[dict[str, Any], tuple[bytes, ...]] | None = None
@@ -285,13 +363,21 @@ class TeleoperationServer:
         return self._evaluation_server
 
     @property
-    def batch_active(self) -> bool:
-        return self._batch_task is not None and not self._batch_task.done()
+    def batch_status(self) -> dict[str, Any]:
+        """The last batch status a client reported with ``batch.report`` (read-only here)."""
+        return json.loads(json.dumps(self._batch_status))
 
     @property
-    def batch_status(self) -> dict[str, Any]:
-        status = self._batch_job.status if self._batch_job is not None else self._batch_status
-        return json.loads(json.dumps(status))
+    def state_check_status(self) -> dict[str, Any]:
+        if self._state_check is None:
+            from ..robots.so101.state_check import idle_state_check_status
+
+            return idle_state_check_status()
+        return self._state_check.to_dict()
+
+    @property
+    def state_check_active(self) -> bool:
+        return self._state_check is not None and self._state_check.active
 
     @property
     def dropped_messages(self) -> int:
@@ -356,10 +442,9 @@ class TeleoperationServer:
                 except TeleoperationTransportError:
                     evaluation_command = {}
                 if evaluation_command and "clientId" not in evaluation_command:
-                    if self.batch_active or self._save_in_progress:
-                        code = "BATCH_ACTIVE" if self.batch_active else "SAVE_IN_PROGRESS"
+                    if self._save_in_progress:
                         response, attachments = evaluation_error(
-                            evaluation_command, code, "The collection is busy."
+                            evaluation_command, "SAVE_IN_PROGRESS", "The collection is busy."
                         ), []
                     else:
                         try:
@@ -379,7 +464,7 @@ class TeleoperationServer:
                     background_save = _as_command(payload).get("command") == "record.save"
                 except TeleoperationTransportError:
                     background_save = False
-                if background_save and not self._save_in_progress and not self.batch_active:
+                if background_save and not self._save_in_progress:
                     # Claim the save before yielding so no other collection command interleaves
                     # with the encode thread; _handle_save releases the claim.
                     self._save_in_progress = True
@@ -392,7 +477,8 @@ class TeleoperationServer:
         finally:
             if self._background_requests:
                 await asyncio.gather(*self._background_requests, return_exceptions=True)
-            await self._stop_batch()
+            if self._state_check is not None:
+                self._state_check.cancel()
             stream_task.cancel()
             broadcast_task.cancel()
             await asyncio.gather(stream_task, broadcast_task, return_exceptions=True)
@@ -471,7 +557,6 @@ class TeleoperationServer:
             preview
             and bool(self.session.profile.get("captureRgb", False))
             and self._previews_requested()
-            and not self.batch_active
         ):
             configured_hz = self.session.profile.get("streamHz", 30)
             try:
@@ -747,8 +832,8 @@ class TeleoperationServer:
         if kind in {"evaluation.configure", "stream.stop"}:
             if client_id != "node-admin":
                 raise TeleoperationCommandRejected("LEASE_REQUIRED", "Administrator access is required.")
-            if self.batch_active or self._save_in_progress:
-                raise TeleoperationCommandRejected("BATCH_ACTIVE", "The collection is busy.")
+            if self._save_in_progress:
+                raise TeleoperationCommandRejected("SAVE_IN_PROGRESS", "The collection is busy.")
             if kind == "stream.stop":
                 if self.session.recording:
                     self.session.stop_recording("node-admin", admin=True)
@@ -785,10 +870,8 @@ class TeleoperationServer:
             return {"kind": kind, "profile": profile}
         if kind == "batch.status":
             return {"kind": "batch.status", "batch": self.batch_status}
-        if kind in _BATCH_BLOCKED_COMMANDS and self.batch_active:
-            raise TeleoperationCommandRejected(
-                "BATCH_ACTIVE", "Batch generation is running; wait for it to finish or cancel it."
-            )
+        if kind == "states.check.status":
+            return {"kind": kind, "check": self.state_check_status}
         if (
             kind in _SAVE_BLOCKED_COMMANDS
             and self._save_in_progress
@@ -852,7 +935,9 @@ class TeleoperationServer:
             self.session.ping(client_id, lease_id)
             return {"kind": "ping", "serverTime": time.time()}
         if kind == "record.start":
-            episode_id = self.session.start_recording(client_id, lease_id, admin=admin)
+            episode_id = self.session.start_recording(
+                client_id, lease_id, admin=admin, task=command.get("task")
+            )
             await self.publish_snapshot()
             return {"kind": "record.start", "episodeId": episode_id, **(self.session.recording_attempt or {})}
         if kind == "record.stop":
@@ -889,17 +974,27 @@ class TeleoperationServer:
             episode_id = self.session.discard_recording(client_id, lease_id, admin=admin)
             await self.publish_snapshot()
             return {"kind": "record.discard", "episodeId": episode_id, "discarded": True}
-        if kind in {"batch.start", "batch.cancel"} and not admin:
-            # The lease holder may control batches too; validate (and refresh) its lease.
+        if kind == "record.retry":
+            result = self.session.retry_recording(client_id, lease_id, admin=admin)
+            await self.publish_snapshot()
+            return {"kind": "record.retry", **result}
+        if kind in {"states.check", "states.check.cancel"} and not admin:
+            # The lease holder may run checks too; validate (and refresh) its lease.
             self.session.ping(client_id, lease_id)  # type: ignore[arg-type]
-        if kind == "batch.start":
-            return {"kind": "batch.start", "batch": self._start_batch(command)}
-        if kind == "batch.cancel":
-            if self.batch_active:
-                self._batch_cancel_event.set()
-                if self._batch_job is not None:
-                    self._batch_job.request_cancel()
-            return {"kind": "batch.cancel", "batch": self.batch_status}
+        if kind == "states.check":
+            return {"kind": "states.check", "check": self._start_state_check(command)}
+        if kind == "states.check.cancel":
+            if self._state_check is not None:
+                self._state_check.cancel()
+            return {"kind": kind, "check": self.state_check_status}
+        if kind == "batch.report":
+            # Only the lease holder running the batch reports it; the app shows it read-only.
+            self.session.ping(client_id, lease_id)  # type: ignore[arg-type]
+            self._batch_status = _reported_batch_status(command.get("batch"), client_id)
+            if self._batch_status["status"] != "running":
+                self._batch_status_published_at = 0.0
+            await self._publish_batch_status()
+            return {"kind": kind, "batch": self.batch_status}
         if kind == "episode.update":
             episode_id = command.get("episodeId")
             if not isinstance(episode_id, str) or not episode_id:
@@ -977,184 +1072,66 @@ class TeleoperationServer:
         if kind == "session.shutdown":
             if not admin:
                 raise TeleoperationLeaseError("Only the node administrator may shut down a session.")
-            if self.batch_active:
-                self._batch_cancel_event.set()
+            if self._state_check is not None:
+                self._state_check.cancel()
             self.session.interrupt_recording()
             self.stop()
             return {"kind": "session.shutdown", "stopped": True}
         raise TeleoperationTransportError(f"Unsupported command '{kind}'.")
 
-    # --- batch generation -------------------------------------------------------------------
+    # --- Check scenes and client batch status ----------------------------------------------
 
-    def _parse_batch_request(self, command: Mapping[str, Any]) -> tuple[list[str], int, int, tuple[int, ...]]:
-        state_ids = command.get("stateIds", "all")
-        episodes_per_state = command.get("episodesPerState", 1)
-        workers = command.get("workers", 1)
-        egl_devices = command.get("eglDevices")
-        if state_ids != "all" and (
-            not isinstance(state_ids, list)
-            or not state_ids
-            or not all(isinstance(item, str) and item for item in state_ids)
-        ):
-            raise TeleoperationTransportError("stateIds must be 'all' or a non-empty array of state IDs.")
-        if (
-            not isinstance(episodes_per_state, int)
-            or isinstance(episodes_per_state, bool)
-            or not 1 <= episodes_per_state <= MAX_BATCH_EPISODES_PER_STATE
-        ):
-            raise TeleoperationTransportError(
-                f"episodesPerState must be an integer between 1 and {MAX_BATCH_EPISODES_PER_STATE}."
+    def _start_state_check(self, command: Mapping[str, Any]) -> dict[str, Any]:
+        """Start a per-state task check in its own process (see ``robots.so101.state_check``)."""
+        from ..robots.so101.state_check import (
+            DEFAULT_STATE_CHECK_SECONDS,
+            MAX_STATE_CHECK_SECONDS,
+            StateCheckContext,
+            StateCheckJob,
+        )
+
+        if self.state_check_active:
+            raise TeleoperationCommandRejected(
+                "CHECK_ACTIVE", "A scene check is already running; wait for it or stop it."
             )
-        if not isinstance(workers, int) or isinstance(workers, bool) or workers < 1:
-            raise TeleoperationTransportError("workers must be a positive integer.")
-        if command.get("controller", "so101-pick-place") not in BATCH_CONTROLLERS:
-            raise TeleoperationTransportError("Unsupported batch controller.")
-        if egl_devices is not None and (
-            not isinstance(egl_devices, list)
-            or not all(isinstance(item, int) and not isinstance(item, bool) and item >= 0 for item in egl_devices)
-        ):
-            raise TeleoperationTransportError("eglDevices must be an array of non-negative integers.")
-        collection = self.session.collection
-        known = {state.state_id for state in collection.states}
-        selected = sorted(known, key=lambda state_id: collection.state(state_id).index) if state_ids == "all" else list(state_ids)
-        missing = [state_id for state_id in selected if state_id not in known]
-        if missing:
-            raise TeleoperationStateError(f"Randomized state '{missing[0]}' was not found.")
-        # One process per CPU at most; the pool never exceeds the number of attempts.
-        workers = min(workers, cpu_count())
-        return selected, episodes_per_state, workers, tuple(egl_devices or ())
-
-    def _default_batch_worker(self, staging_root: Path) -> tuple[Callable[..., Any], Mapping[str, Any]]:
         scene = getattr(self.session.environment, "scene", None)
         if getattr(scene, "bundle", None) is None:
-            raise TeleoperationSessionError("Batch generation needs a session built from a scene bundle.")
-        context = BatchWorkerContext.for_scene(
-            scene,
+            raise TeleoperationSessionError("Checking scenes needs a session built from a scene bundle.")
+        state_ids = command.get("stateIds", "all")
+        collection = self.session.collection
+        known = [state.state_id for state in sorted(collection.states, key=lambda state: state.index)]
+        if state_ids == "all":
+            selected = [state_id for state_id in known if collection.state(state_id).index > 0]
+        elif isinstance(state_ids, list) and state_ids and all(isinstance(item, str) for item in state_ids):
+            missing = [state_id for state_id in state_ids if state_id not in known]
+            if missing:
+                raise TeleoperationStateError(f"Randomized state '{missing[0]}' was not found.")
+            selected = list(dict.fromkeys(state_ids))
+        else:
+            raise TeleoperationTransportError("stateIds must be 'all' or a non-empty array of state IDs.")
+        budget = command.get("timeBudgetSeconds", DEFAULT_STATE_CHECK_SECONDS)
+        if (
+            not isinstance(budget, (int, float))
+            or isinstance(budget, bool)
+            or not 1 <= budget <= MAX_STATE_CHECK_SECONDS
+        ):
+            raise TeleoperationTransportError(
+                f"timeBudgetSeconds must be a number between 1 and {MAX_STATE_CHECK_SECONDS:g}."
+            )
+        context = StateCheckContext.for_bundle(
+            scene.bundle,
             self.session.profile,
-            collection_dir=self.session.collection.root,
+            selected,
+            collection_dir=collection.root,
             collection_id=self.session.collection_id,
-            staging_root=staging_root,
+            allowed_contacts=_batch_allowed_contacts(command.get("allowedContacts")),
+            time_budget=float(budget),
         )
-        return run_so101_attempt, {"context": context}
-
-    def _start_batch(self, command: Mapping[str, Any]) -> dict[str, Any]:
-        if self.batch_active:
-            raise TeleoperationCommandRejected("BATCH_ACTIVE", "A batch is already running.")
-        if self.session.recording or self.session.save_pending or self._save_in_progress:
-            raise TeleoperationCommandRejected(
-                "RECORDING_ALREADY_ACTIVE",
-                "Stop the current recording and save or discard it before starting a batch.",
-            )
-        state_ids, episodes_per_state, workers, egl_devices = self._parse_batch_request(command)
-        temporary_lock: CollectionLock | None = None
-        if self._collection_lock is None:
-            temporary_lock = CollectionLock(self.session.collection.root)
-            try:
-                temporary_lock.acquire()
-            except RuntimeError as error:
-                raise TeleoperationCommandRejected("COLLECTION_LOCKED", str(error)) from error
-        try:
-            collection = self.session.collection
-            dataset_root = collection.root / "dataset"
-            cleanup_stale_staging(dataset_root)
-            seeds = {state.state_id: state.seed for state in collection.states}
-            plan = build_batch_plan(
-                state_ids,
-                episodes_per_state,
-                collection.reserve_recording_indices(len(state_ids) * episodes_per_state),
-                lambda state_id, recording_index: derive_seed(seeds[state_id], recording_index),
-            )
-            workers = min(workers, len(plan))
-            job = BatchJob(collection=collection, plan=plan, dataset_root=dataset_root, workers=workers)
-            runner = BatchRunner(workers=workers, staging_root=dataset_root / "staging", job_id=job.job_id)
-            factory = self._batch_worker_factory or self._default_batch_worker
-            worker, arguments = factory(runner.staging_root)
-            self._batch_cancel_event = threading.Event()
-            self._batch_job = job
-            self._batch_task = asyncio.create_task(
-                self._execute_batch(job, runner, worker, arguments, egl_devices, temporary_lock)
-            )
-        except BaseException:
-            if temporary_lock is not None:
-                temporary_lock.release()
-            raise
-        return self.batch_status
-
-    async def _execute_batch(
-        self,
-        job: BatchJob,
-        runner: BatchRunner,
-        worker: Callable[..., Any],
-        arguments: Mapping[str, Any],
-        egl_devices: tuple[int, ...],
-        temporary_lock: CollectionLock | None,
-    ) -> None:
-        """Run the pool on a thread and commit outcomes on the event loop, in plan order."""
-        loop = asyncio.get_running_loop()
-        events: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
-        cancel_event = self._batch_cancel_event
-        error: str | None = None
-        result = None
-
-        def post(kind: str, value: Any) -> None:
-            loop.call_soon_threadsafe(events.put_nowait, (kind, value))
-
-        def handle(kind: str, value: Any) -> None:
-            nonlocal error
-            if kind == "progress":
-                job.progress(value)
-                return
-            try:
-                committed = job.resolve(value)
-            except Exception as failure:  # noqa: BLE001 - a commit failure stops the job.
-                error = f"Commit failed: {type(failure).__name__}: {failure}"
-                cancel_event.set()
-                return
-            if committed:
-                self._batch_status_published_at = 0.0
-
-        runner_future = asyncio.ensure_future(
-            asyncio.to_thread(
-                runner.run,
-                job.plan,
-                worker,
-                worker_arguments=arguments,
-                cancel_event=cancel_event,
-                on_progress=lambda value: post("progress", value),
-                on_outcome=lambda value: post("outcome", value),
-                egl_devices=egl_devices,
-            )
-        )
-        try:
-            try:
-                while True:
-                    while not events.empty():
-                        handle(*events.get_nowait())
-                    if runner_future.done():
-                        break
-                    await self._publish_batch_status()
-                    await asyncio.wait({runner_future}, timeout=0.1)
-                result = runner_future.result()
-            except asyncio.CancelledError:
-                cancel_event.set()
-                await asyncio.wait({runner_future})
-                raise
-            except Exception as failure:  # noqa: BLE001 - reported in the batch status.
-                error = error or f"{type(failure).__name__}: {failure}"
-        finally:
-            # Outcomes resolved before the runner returned are already queued.
-            while not events.empty():
-                handle(*events.get_nowait())
-            self._batch_status = job.finish(result, error=error)
-            self._batch_job = None
-            if temporary_lock is not None:
-                temporary_lock.release()
-            self._batch_status_published_at = 0.0
-            try:
-                await self._publish_batch_status()
-                await self.publish_snapshot()
-            except Exception:  # noqa: BLE001 - the transport may already be closing.
-                pass
+        if self._state_check is not None:
+            self._state_check.cancel()
+        options = {"target": self._state_check_target} if self._state_check_target is not None else {}
+        self._state_check = StateCheckJob(context, **options)
+        return self._state_check.to_dict()
 
     async def _publish_batch_status(self) -> None:
         """Publish batch progress on ``teleop.batch.v1.<sessionId>`` at most twice a second."""
@@ -1177,19 +1154,3 @@ class TeleoperationServer:
             await self._publisher.send_multipart([topic, _json(header)], flags=zmq.NOBLOCK)
         except Exception:  # noqa: BLE001 - progress messages are best effort.
             self._dropped_messages += 1
-
-    async def _stop_batch(self) -> None:
-        """Cancel a running batch on shutdown and wait until it has committed and cleaned up."""
-        task = self._batch_task
-        if task is None or task.done():
-            return
-        self._batch_cancel_event.set()
-        if self._batch_job is not None:
-            self._batch_job.request_cancel()
-        try:
-            await task
-        except asyncio.CancelledError:
-            if not task.cancelled():
-                raise
-        except Exception:  # noqa: BLE001 - shutdown continues; the status records the failure.
-            pass

@@ -21,6 +21,8 @@ import {
 import { useParams, useRouter } from 'next/navigation';
 import { useEffect, useState } from 'react';
 
+import { McpAppControl } from '@/components/mcp/McpAppControl';
+
 import {
   deleteScene,
   getProject,
@@ -172,6 +174,7 @@ export function SceneBrowser() {
             </div>
           </div>
           <div className="flex items-center gap-2">
+            <McpAppControl className="mr-2" />
             <Button
               variant="primary"
               onClick={() => router.push(`/projects/${projectId}/scenes/new`)}

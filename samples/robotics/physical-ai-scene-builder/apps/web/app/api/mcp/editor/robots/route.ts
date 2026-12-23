@@ -3,6 +3,7 @@
 
 import { z } from 'zod';
 
+import { appKeyForEditor } from '@/lib/mcp/bridge';
 import { bearerToken, checkMcpOrigin } from '@/lib/mcp/http';
 import { removeSharedRobot, shareRobot } from '@/lib/mcp/robotImports';
 
@@ -14,7 +15,7 @@ export async function POST(request: Request) {
   if (denied) return denied;
   try {
     return Response.json(
-      await shareRobot(bearerToken(request), {
+      await shareRobot(appKeyForEditor(bearerToken(request)), {
         body: request.body,
         name: decodeURIComponent(request.headers.get('x-robot-name') ?? 'robot.zip'),
         source: 'editor',
@@ -36,7 +37,7 @@ export async function DELETE(request: Request) {
     .safeParse(await request.json().catch(() => null));
   if (!body.success) return Response.json({ error: 'Invalid robot id.' }, { status: 400 });
   try {
-    await removeSharedRobot(bearerToken(request), body.data.id);
+    await removeSharedRobot(appKeyForEditor(bearerToken(request)), body.data.id);
     return new Response(null, { status: 204 });
   } catch (error) {
     return Response.json(

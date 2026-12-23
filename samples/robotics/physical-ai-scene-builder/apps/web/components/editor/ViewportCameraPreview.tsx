@@ -8,11 +8,11 @@ import { MUJOCO_ROOT_ROTATION_X } from '@mujoco-studio/scene';
 import type { CameraNode, SceneGraph } from '@mujoco-studio/types';
 import { GeomType } from '@mujoco-studio/types';
 import { Canvas, useFrame, useThree } from '@react-three/fiber';
-import { X } from 'lucide-react';
+import { Expand, Maximize2, Minimize2, Shrink, X } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 
-import { Button } from '@mujoco-studio/ui';
+import { Button, cn } from '@mujoco-studio/ui';
 import type { BoxFace } from '@/lib/editor/document';
 import {
   geomShading,
@@ -266,9 +266,12 @@ function CameraPreviewScene({
   );
 }
 
+const EDITOR_VIEW = '__editor_view__';
+
 export function CameraPreviewWindow({
   cameraId,
   onClose,
+  onCameraChange,
   textureUrlsByMaterial,
   textureUrlsByGeom,
   textureFaceByGeom,
@@ -280,6 +283,8 @@ export function CameraPreviewWindow({
 }: {
   cameraId: string;
   onClose: () => void;
+  /** Switch the preview to another scene camera. */
+  onCameraChange?: (cameraId: string) => void;
   textureUrlsByMaterial: Record<string, string>;
   textureUrlsByGeom: Record<string, string>;
   textureFaceByGeom: Record<string, BoxFace>;
@@ -290,31 +295,109 @@ export function CameraPreviewWindow({
   splatCleanup?: SplatCleanup;
 }) {
   const { graph, getSimulation } = usePhysics();
+  const sectionRef = useRef<HTMLElement>(null);
+  // Expanded fills the viewport area; the editor camera underneath keeps its orbit pose.
+  const [expanded, setExpanded] = useState(false);
+  const [fullscreen, setFullscreen] = useState(false);
+
+  useEffect(() => {
+    const sync = () =>
+      setFullscreen(
+        Boolean(sectionRef.current) && document.fullscreenElement === sectionRef.current,
+      );
+    document.addEventListener('fullscreenchange', sync);
+    return () => document.removeEventListener('fullscreenchange', sync);
+  }, []);
+
+  useEffect(() => {
+    if (!expanded || fullscreen) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setExpanded(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [expanded, fullscreen]);
+
   const node = graph?.nodes[cameraId];
   if (!node || node.kind !== 'camera') return null;
   const size = getSimulation()?.cameraOutputSize(node.mjIndex) ?? { width: 4, height: 3 };
+  const cameras = (graph?.order ?? [])
+    .map((id) => graph?.nodes[id])
+    .filter((candidate): candidate is CameraNode => candidate?.kind === 'camera');
+
+  const toggleFullscreen = () => {
+    const section = sectionRef.current;
+    if (!section) return;
+    if (document.fullscreenElement) document.exitFullscreen().catch(() => undefined);
+    // Where full screen is refused (iframes, policy), fall back to filling the viewport.
+    else section.requestFullscreen().catch(() => setExpanded(true));
+  };
 
   return (
     <section
+      ref={sectionRef}
       data-testid="camera-preview-window"
       aria-label={`Camera preview: ${node.name}`}
-      className="absolute bottom-3 left-3 z-20 flex h-64 w-80 max-w-[calc(100%-1.5rem)] flex-col border border-border bg-surface shadow-2xl"
+      className={cn(
+        'absolute z-20 flex flex-col border border-border bg-surface shadow-2xl',
+        expanded || fullscreen ? 'inset-0' : 'bottom-3 left-3 h-64 w-80 max-w-[calc(100%-1.5rem)]',
+      )}
     >
       <div className="mb-2 flex items-center justify-between gap-2">
         <div className="min-w-0 px-3 pt-2">
-          <span className="block truncate text-xs font-medium text-foreground">{node.name}</span>
+          <select
+            aria-label="Previewed camera"
+            className="block max-w-full truncate bg-transparent text-xs font-medium text-foreground [&>option]:bg-surface [&>option]:text-foreground"
+            value={node.id}
+            onChange={(event) => {
+              if (event.target.value === EDITOR_VIEW) onClose();
+              else onCameraChange?.(event.target.value);
+            }}
+          >
+            <option value={EDITOR_VIEW}>Editor view</option>
+            {cameras.map((camera) => (
+              <option key={camera.id} value={camera.id}>
+                {camera.name}
+              </option>
+            ))}
+          </select>
           <span className="text-[10px] uppercase tracking-[0.12em] text-muted">Camera preview</span>
         </div>
-        <Button
-          size="icon"
-          variant="ghost"
-          className="mr-2 mt-1 shrink-0"
-          onClick={onClose}
-          title="Close camera preview"
-          aria-label="Close camera preview"
-        >
-          <X />
-        </Button>
+        <div className="mr-2 mt-1 flex shrink-0 gap-1">
+          {!fullscreen && (
+            <Button
+              size="icon"
+              variant="ghost"
+              onClick={() => setExpanded((value) => !value)}
+              title={expanded ? 'Shrink camera preview' : 'Expand camera preview to the viewport'}
+              aria-label={expanded ? 'Shrink camera preview' : 'Expand camera preview'}
+              aria-pressed={expanded}
+            >
+              {expanded ? <Minimize2 /> : <Maximize2 />}
+            </Button>
+          )}
+          <Button
+            size="icon"
+            variant="ghost"
+            onClick={toggleFullscreen}
+            title={fullscreen ? 'Exit full screen' : 'Full screen'}
+            aria-label={
+              fullscreen ? 'Exit full screen camera preview' : 'Full screen camera preview'
+            }
+            aria-pressed={fullscreen}
+          >
+            {fullscreen ? <Shrink /> : <Expand />}
+          </Button>
+          <Button
+            size="icon"
+            variant="ghost"
+            onClick={onClose}
+            title="Close camera preview"
+            aria-label="Close camera preview"
+          >
+            <X />
+          </Button>
+        </div>
       </div>
       <div
         className="flex min-h-0 flex-1 items-center justify-center overflow-hidden border-t border-border bg-[#111821] [container-type:size]"
@@ -368,22 +451,35 @@ export interface CameraCaptureRequest {
 export type CameraCaptureResult =
   { dataUrl: string; splat: 'none' | 'hidden' | 'shown' | 'failed' } | { error: string };
 
+/** Frames to keep drawing after the splat loads: Spark sorts it in a worker before it shows. */
+const SPLAT_DRAW_FRAMES = 30;
+
 /** Renders frames until textures and the splat have settled, then reads the canvas once. */
 function CaptureWhenReady({
   waitForSplat,
+  withSplat,
   onCapture,
 }: {
   waitForSplat: boolean;
+  withSplat: boolean;
   onCapture: (dataUrl: string) => void;
 }) {
   const gl = useThree((state) => state.gl);
   const waitRef = useRef(waitForSplat);
+  const withSplatRef = useRef(withSplat);
   const onCaptureRef = useRef(onCapture);
-  const progress = useRef({ frames: 0, settledAt: -1, requested: false, done: false });
+  const progress = useRef({
+    frames: 0,
+    settledAt: -1,
+    splatAt: -1,
+    requested: false,
+    done: false,
+  });
   useEffect(() => {
     waitRef.current = waitForSplat;
+    withSplatRef.current = withSplat;
     onCaptureRef.current = onCapture;
-  }, [waitForSplat, onCapture]);
+  }, [waitForSplat, withSplat, onCapture]);
 
   useFrame(() => {
     const state = progress.current;
@@ -396,8 +492,10 @@ function CaptureWhenReady({
       });
     }
     if (state.done || state.settledAt < 0 || waitRef.current) return;
+    if (withSplatRef.current && state.splatAt < 0) state.splatAt = state.frames;
     // A few more frames let loaded textures and the splat reach the drawing buffer.
     if (state.frames < state.settledAt + 4) return;
+    if (state.splatAt >= 0 && state.frames < state.splatAt + SPLAT_DRAW_FRAMES) return;
     state.done = true;
     // useFrame runs before this frame renders; preserveDrawingBuffer keeps the previous one.
     onCaptureRef.current(gl.domElement.toDataURL('image/png'));
@@ -409,7 +507,7 @@ function CaptureWhenReady({
  * An off-screen camera render for agents (MCP `render_camera`): the camera preview's scene and
  * MuJoCo-parity shading at an exact pixel size, so the image matches native recordings.
  */
-export function CameraCapture({
+function CameraCaptureJob({
   request,
   onDone,
   ...scene
@@ -429,31 +527,46 @@ export function CameraCapture({
         : 'shown';
 
   return (
+    <>
+      <CameraPreviewScene
+        {...scene}
+        view={request.view}
+        hideSplat={request.hideSplat}
+        onSplatStatus={setSplatStatus}
+      />
+      <CaptureWhenReady
+        waitForSplat={wantsSplat && !splatSettled}
+        withSplat={wantsSplat && splatStatus === 'ready'}
+        onCapture={(dataUrl) => onDone(request.id, { dataUrl, splat })}
+      />
+    </>
+  );
+}
+
+export function CameraCapture({
+  request,
+  ...props
+}: CameraSceneProps & {
+  request: CameraCaptureRequest | null;
+  onDone: (id: string, result: CameraCaptureResult) => void;
+}) {
+  return (
     <div
       aria-hidden
       className="pointer-events-none fixed top-0"
-      style={{ left: -10_000, width: request.width, height: request.height }}
+      style={{ left: -10_000, width: request?.width ?? 1, height: request?.height ?? 1 }}
     >
       <Canvas
-        key={request.id}
         className="size-full"
         dpr={1}
         flat
         linear
         shadows
+        frameloop={request ? 'always' : 'never'}
         gl={{ preserveDrawingBuffer: true, antialias: true }}
         camera={{ position: [0, 0, 1], fov: 45, near: 0.01, far: 50 }}
       >
-        <CameraPreviewScene
-          {...scene}
-          view={request.view}
-          hideSplat={request.hideSplat}
-          onSplatStatus={setSplatStatus}
-        />
-        <CaptureWhenReady
-          waitForSplat={wantsSplat && !splatSettled}
-          onCapture={(dataUrl) => onDone(request.id, { dataUrl, splat })}
-        />
+        {request && <CameraCaptureJob key={request.id} request={request} {...props} />}
       </Canvas>
     </div>
   );

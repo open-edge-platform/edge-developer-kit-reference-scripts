@@ -273,9 +273,9 @@ def _void_unscored(result: EpisodeResult) -> str | None:
 
 
 def lerobot_checkpoint_files(checkpoint: Path) -> list[Path]:
-    """LeRobot checkpoint files that determine behaviour: config, weights, and processor JSONs."""
+    """LeRobot checkpoint files that determine behaviour: config, weights (or OpenVINO IR), and processor JSONs."""
     root = checkpoint.resolve()
-    files = {root / 'config.json', root / 'model.safetensors', *root.glob('*.json')}
+    files = {root / 'config.json', root / 'model.safetensors', root / 'act.xml', root / 'act.bin', *root.glob('*.json')}
     return sorted(path for path in files if path.is_file())
 
 

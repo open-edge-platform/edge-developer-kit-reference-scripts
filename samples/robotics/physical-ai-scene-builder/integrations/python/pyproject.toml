@@ -19,6 +19,7 @@ dependencies = [
 robotic-studio-physicalai-openvino-eval = "robotic_studio.physicalai_openvino:main"
 robotic-studio-physicalai-openvino-convert = "robotic_studio.physicalai_export:main"
 robotic-studio-lerobot-eval = "robotic_studio.lerobot_policy:main"
+robotic-studio-lerobot-openvino-convert = "robotic_studio.lerobot_openvino:main"
 robotic-studio-teleoperate = "robotic_studio.teleoperation.cli:main"
 robotic-studio-compare-runs = "robotic_studio.evaluation_loop:compare_runs_main"
 robotic-studio-so101-calibrate = "robotic_studio.real.so101_calibrate:main"

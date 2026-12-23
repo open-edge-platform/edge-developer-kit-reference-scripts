@@ -42,14 +42,13 @@ def _watch_parent(stop: threading.Event, parent_pid: int | None) -> None:
 async def _run(arguments: argparse.Namespace) -> None:
     profile = load_profile(arguments.profile)
     collection_dir = Path(arguments.collection_dir)
-    # This worker is the collection's sole owner (collection.json and batch commits). The server
-    # reuses this lock for batch jobs instead of locking the same file a second time.
+    # This worker is the collection's sole owner (collection.json and episode commits).
     collection_lock = CollectionLock(collection_dir).acquire()
     try:
         cleanup_stale_staging(collection_dir / "dataset")
         scene = load_scene(arguments.scene_bundle)
         try:
-            await _serve(arguments, profile, collection_dir, scene, collection_lock)
+            await _serve(arguments, profile, collection_dir, scene)
         finally:
             scene.bundle.close()
     finally:
@@ -61,7 +60,6 @@ async def _serve(
     profile: dict[str, Any],
     collection_dir: Path,
     scene: Any,
-    collection_lock: CollectionLock,
 ) -> None:
     environment = build_teleoperation_environment(scene, profile)
     try:
@@ -86,7 +84,6 @@ async def _serve(
             control_port=arguments.control_port,
             publisher_port=arguments.publisher_port,
             stream_port=arguments.stream_port,
-            collection_lock=collection_lock,
         )
         parent_closed = threading.Event()
         parent_task: asyncio.Task[None] | None = None

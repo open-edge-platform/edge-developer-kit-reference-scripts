@@ -23,6 +23,7 @@ import {
   parseTeleoperationProfileV1,
   type TeleoperationCommandKindV1,
   type TeleoperationBatchStatusV1,
+  type TeleoperationStateCheckStatusV1,
   type TeleoperationCarryOverV1,
   type TeleoperationEndpointsV1,
   type TeleoperationEpisodeSummaryV1,
@@ -63,7 +64,7 @@ import {
   recordCollectionSource,
   writeCarryOver,
 } from './sceneVersions';
-import type { TeleoperationBatchStartOptions } from './batchRequest';
+import { planGeneratedStateDeletion, type StateDeletionResult } from './stateDeletion';
 import {
   readBackdropRenderProgress,
   type TeleoperationBackdropRenderProgress,
@@ -534,7 +535,7 @@ function errorStatus(code: string): number {
   if (code === 'SESSION_MISMATCH' || code === 'SCENE_CHANGED') return 409;
   if (code === 'RECORDING_NOT_ACTIVE' || code === 'RECORDING_ALREADY_ACTIVE') return 409;
   if (code === 'SESSION_STOPPING') return 409;
-  if (code === 'BATCH_ACTIVE' || code === 'SAVE_IN_PROGRESS' || code === 'COLLECTION_LOCKED') {
+  if (code === 'CHECK_ACTIVE' || code === 'SAVE_IN_PROGRESS' || code === 'COLLECTION_LOCKED') {
     return 409;
   }
   return 400;
@@ -1196,11 +1197,24 @@ function episodeFor(record: TeleoperationRecord, episodeId: string): Teleoperati
 
 export async function startTeleoperationRecording(
   sessionId: string,
+  task: string,
 ): Promise<TeleoperationSessionSummary> {
   const record = recordFor(sessionId);
-  const result = await queuedExchange(record, 'record.start');
+  const result = await queuedExchange(record, 'record.start', { task });
   record.summary.recording = 'recording';
   if (typeof result.episodeId === 'string') record.summary.activeEpisodeId = result.episodeId;
+  return cloneSummary(record.summary);
+}
+
+/** Discards the unsaved attempt and restores the selected state; saved episodes stay. */
+export async function retryTeleoperationRecording(
+  sessionId: string,
+): Promise<TeleoperationSessionSummary> {
+  const record = recordFor(sessionId);
+  await queuedExchange(record, 'record.retry');
+  clearBackdropProgress(record);
+  delete record.summary.activeEpisodeId;
+  await describe(record);
   return cloneSummary(record.summary);
 }
 
@@ -1357,34 +1371,101 @@ export async function deleteTeleoperationState(
   return cloneSummary(record.summary);
 }
 
-async function batchExchange(
+export async function deleteTeleoperationStates(
   sessionId: string,
-  command: 'batch.start' | 'batch.status' | 'batch.cancel',
+  requested: readonly string[] | 'all',
+): Promise<{ session: TeleoperationSessionSummary; result: StateDeletionResult }> {
+  const record = recordFor(sessionId);
+  await describe(record);
+  if (record.summary.recording === 'recording') {
+    throw new TeleoperationSessionError('Generated scenes cannot be deleted while recording.', 409);
+  }
+  const plan = planGeneratedStateDeletion(
+    record.summary.states,
+    record.summary.episodes,
+    record.summary.pendingRecording,
+    requested,
+  );
+  const result: StateDeletionResult = { ...plan, deleted: [] };
+  try {
+    for (const [position, stateId] of plan.deletable.entries()) {
+      try {
+        const response = await queuedExchange(record, 'state.delete', { stateId });
+        if (response.stateId !== stateId || response.deleted !== true) {
+          throw new TeleoperationSessionError(
+            'The native state deletion response was invalid.',
+            502,
+          );
+        }
+        result.deleted.push(stateId);
+      } catch (error) {
+        // Stop at the first failure; the rest stay and are reported, never silently dropped.
+        if (result.deleted.length === 0) throw error;
+        const reason = error instanceof Error ? error.message : 'Deletion stopped.';
+        for (const remaining of plan.deletable.slice(position)) {
+          const state = record.summary.states.find((candidate) => candidate.stateId === remaining);
+          result.skipped.push({ stateId: remaining, label: state?.label ?? remaining, reason });
+        }
+        break;
+      }
+    }
+  } finally {
+    await describe(record);
+  }
+  return { session: cloneSummary(record.summary), result };
+}
+
+/** Starts Check scenes in the worker's background check process; poll it with `getTeleoperationStateCheck`. */
+export function startTeleoperationStateCheck(
+  sessionId: string,
+  requested: readonly string[] | 'all',
+): Promise<TeleoperationStateCheckStatusV1> {
+  return stateCheckExchange(sessionId, 'states.check', {
+    stateIds: requested === 'all' ? 'all' : [...requested],
+  });
+}
+
+export function getTeleoperationStateCheck(
+  sessionId: string,
+): Promise<TeleoperationStateCheckStatusV1> {
+  return stateCheckExchange(sessionId, 'states.check.status');
+}
+
+export function cancelTeleoperationStateCheck(
+  sessionId: string,
+): Promise<TeleoperationStateCheckStatusV1> {
+  return stateCheckExchange(sessionId, 'states.check.cancel');
+}
+
+async function stateCheckExchange(
+  sessionId: string,
+  command: 'states.check' | 'states.check.status' | 'states.check.cancel',
   fields: Record<string, unknown> = {},
+): Promise<TeleoperationStateCheckStatusV1> {
+  const record = recordFor(sessionId);
+  const response = await queuedExchange(record, command, fields);
+  if (!isRecord(response.check) || !Array.isArray(response.check.results)) {
+    throw new TeleoperationSessionError(`The native '${command}' response was invalid.`, 502);
+  }
+  return response.check as unknown as TeleoperationStateCheckStatusV1;
+}
+
+/** The batch status an SDK client last reported (`generate_dataset.py --workers`); read-only here. */
+export async function getTeleoperationBatch(
+  sessionId: string,
 ): Promise<TeleoperationBatchStatusV1> {
   const record = recordFor(sessionId);
-  const result = await queuedExchange(record, command, fields);
+  const result = await queuedExchange(record, 'batch.status');
   if (!isRecord(result.batch)) {
-    throw new TeleoperationSessionError(`The native '${command}' response was invalid.`, 502);
+    throw new TeleoperationSessionError("The native 'batch.status' response was invalid.", 502);
   }
   const batch = result.batch as unknown as TeleoperationBatchStatusV1;
   record.summary.batch = batch;
-  return { ...batch, failuresByReason: { ...batch.failuresByReason } };
-}
-
-export function startTeleoperationBatch(
-  sessionId: string,
-  options: TeleoperationBatchStartOptions,
-): Promise<TeleoperationBatchStatusV1> {
-  return batchExchange(sessionId, 'batch.start', { ...options });
-}
-
-export function getTeleoperationBatch(sessionId: string): Promise<TeleoperationBatchStatusV1> {
-  return batchExchange(sessionId, 'batch.status');
-}
-
-export function cancelTeleoperationBatch(sessionId: string): Promise<TeleoperationBatchStatusV1> {
-  return batchExchange(sessionId, 'batch.cancel');
+  return {
+    ...batch,
+    failuresByReason: { ...batch.failuresByReason },
+    ...(batch.outcomes ? { outcomes: batch.outcomes.map((outcome) => ({ ...outcome })) } : {}),
+  };
 }
 
 export async function endTeleoperationSession(

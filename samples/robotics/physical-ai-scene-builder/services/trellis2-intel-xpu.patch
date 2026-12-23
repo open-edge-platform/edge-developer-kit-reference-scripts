@@ -6214,10 +6214,9 @@ index 0e5f58e..20b044a 100644
      resolution = max(list(x.spatial_shape))
 diff --git a/trellis2_api.py b/trellis2_api.py
 new file mode 100644
-index 0000000..aec7e70
 --- /dev/null
 +++ b/trellis2_api.py
-@@ -0,0 +1,153 @@
+@@ -0,0 +1,171 @@
 +# Copyright (C) 2026 Intel Corporation
 +# SPDX-License-Identifier: Apache-2.0
 +
@@ -6332,9 +6331,17 @@ index 0000000..aec7e70
 +                output_path,
 +                max_faces,
 +            )
-+    except Exception:
++    except Exception as error:
 +        output_path.unlink(missing_ok=True)
 +        output_path.with_suffix(".source.glb").unlink(missing_ok=True)
++        if _is_out_of_memory(error):
++            raise HTTPException(
++                status_code=503,
++                detail={
++                    "code": "out_of_memory",
++                    "message": "The device ran out of memory during generation.",
++                },
++            ) from error
 +        raise
 +
 +    print(f"Saved generated GLB to {output_path}")
@@ -6343,6 +6350,16 @@ index 0000000..aec7e70
 +        media_type="model/gltf-binary",
 +        filename="trellis2.glb",
 +    )
++
++
++def _is_out_of_memory(error: BaseException) -> bool:
++    import torch
++
++    out_of_memory = getattr(torch, "OutOfMemoryError", None)
++    if out_of_memory is not None and isinstance(error, out_of_memory):
++        return True
++    # XPU and older CUDA builds raise RuntimeError with this text instead.
++    return isinstance(error, RuntimeError) and "out of memory" in str(error).lower()
 +
 +
 +def _generate_glb(

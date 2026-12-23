@@ -179,12 +179,13 @@ pixi run ros2 topic echo /studio/bridge/status
 pixi run ros2 service call /studio/bridge/select_initial_state \
   robotic_studio_interfaces/srv/SelectInitialState "{state_id: initial}"
 pixi run ros2 service call /studio/bridge/recording/start \
-  robotic_studio_interfaces/srv/StartRecording "{}"
+  robotic_studio_interfaces/srv/StartRecording "{task: 'Put the yellow block into the box'}"
 pixi run ros2 service call /studio/bridge/recording/stop \
   robotic_studio_interfaces/srv/StopRecording "{save: true}"
 ```
 
-Recording uses Studio's native recorder and dataset format; only stepped frames are
+Recording uses Studio's native recorder and dataset format; `task` is required and is the
+instruction saved with the episode. Only stepped frames are
 captured, so resume after starting a recording. Stopping with `save: true` pauses
 stepping before saving; saving may take up to two minutes and returns the episode ID.
 If saving fails, the recording stays _pending_ and can be saved or discarded again.

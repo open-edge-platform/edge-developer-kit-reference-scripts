@@ -25,11 +25,17 @@ export const USD_FILE = /\.(usd|usda|usdc|usdz)$/i;
 export const GLB_FILE = /\.glb$/i;
 
 async function postConversion(
-  endpoint: string,
+  kind: 'obj' | 'usd' | 'glb',
   body: FormData,
   timeoutMs: number,
   timeoutMessage: string,
 ): Promise<UsdToMjcfResult> {
+  const endpoint =
+    kind === 'usd'
+      ? '/api/assets/usd-to-mjcf'
+      : kind === 'glb'
+        ? '/api/assets/glb-to-mjcf'
+        : '/api/assets/obj2mjcf';
   const controller = new AbortController();
   const timeout = window.setTimeout(() => controller.abort(), timeoutMs);
   let response: Response;
@@ -85,7 +91,7 @@ export async function convertObjToMjcf({
 
   // obj2mjcf can take a while on large meshes (convex decomposition is optional and unused here).
   const { assetId, mjcf, files, libraryError } = await postConversion(
-    '/api/assets/obj2mjcf',
+    'obj',
     body,
     120_000,
     'Converting this object is taking too long. Try again.',
@@ -113,7 +119,7 @@ export function convertUsdToMjcf({
   if (trimmedName) body.append('name', trimmedName);
   if (category) body.append('category', category);
   return postConversion(
-    '/api/assets/usd-to-mjcf',
+    'usd',
     body,
     300_000,
     'Converting this USD asset is taking too long. Try again.',
@@ -140,7 +146,7 @@ export async function convertGlbToMjcf({
   if (trimmedName) body.append('name', trimmedName);
   if (category) body.append('category', category);
   const { assetId, mjcf, files, libraryError } = await postConversion(
-    '/api/assets/glb-to-mjcf',
+    'glb',
     body,
     300_000,
     'Converting this GLB is taking too long. Try again.',

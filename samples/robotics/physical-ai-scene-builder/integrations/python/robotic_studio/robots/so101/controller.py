@@ -55,7 +55,7 @@ from ..bindings import (
     resolve_body,
     site_position,
 )
-from ..overlaps import find_initial_overlaps
+from ..overlaps import ContactAllowance, find_initial_overlaps, without_allowed
 from ..servo import ServoCompensation
 from .adapter import SO101
 
@@ -393,11 +393,10 @@ def _settle_joints(
     further, so it counts as arrived once it stops.
     """
     joints = {name: client.joints[name] for name in targets}
-    compensate = servo is not None and actions is not None
     qpos = None
     for _ in range(max_commands):
         command = dict(targets)
-        if compensate:
+        if servo is not None and actions is not None:
             offset = servo.command({actions[name]: value for name, value in targets.items()}, qpos, physics_steps)
             command = {name: offset[actions[name]] for name in targets}
         snapshot = client.step(joints=command, physics_steps=physics_steps)
@@ -406,7 +405,7 @@ def _settle_joints(
         if all(
             (
                 abs(float(qpos[joint.qpos_slice][0]) - targets[name]) <= tolerance
-                or (compensate and servo.saturated.get(actions[name], False))
+                or (servo is not None and actions is not None and servo.saturated.get(actions[name], False))
             )
             and abs(float(qvel[joint.qvel_slice][0])) <= HOME_POSE_MAX_VELOCITY
             for name, joint in joints.items()
@@ -1817,6 +1816,7 @@ def record_episode(
     state_id: str | None = None,
     vary: bool = True,
     log: Logger | None = None,
+    allowed_contacts: tuple[ContactAllowance, ...] = (),
 ) -> EpisodeOutcome:
     """Record one attempt and save it only when every quality gate passes.
 
@@ -1831,7 +1831,9 @@ def record_episode(
     else:
         client.local.synchronize(client.current_state)
     active_state = state_id or str(getattr(client.current_state, "state_id", "current"))
-    overlaps = find_initial_overlaps(mujoco, client.local.model, client.local.data)
+    overlaps = without_allowed(
+        find_initial_overlaps(mujoco, client.local.model, client.local.data), allowed_contacts
+    )
     if overlaps:
         return EpisodeOutcome(
             active_state,

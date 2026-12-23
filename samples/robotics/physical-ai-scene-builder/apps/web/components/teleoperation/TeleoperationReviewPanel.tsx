@@ -112,11 +112,14 @@ export function TeleoperationReviewPanel({
   const [saving, setSaving] = useState(false);
   const [draftName, setDraftName] = useState('');
   const [draftNotes, setDraftNotes] = useState('');
-  // Background problems (episode loading, replay) stay inline next to the viewer; failures of
-  // user actions open a notice dialog so they are not missed below the fold.
+  // Problems loading or replaying an episode and failed user actions open a notice dialog, so
+  // they are not missed below the fold.
   const [error, setError] = useState<string | null>(null);
   const [rawDatasetNote, setRawDatasetNote] = useState<string | null>(null);
   const showNotice = useNotice();
+  useEffect(() => {
+    if (error) showNotice({ tone: 'error', title: 'Episode not shown', message: error });
+  }, [error, showNotice]);
 
   const episodes = version ? version.episodes : (session?.episodes ?? []);
   const selectedEpisode =
@@ -736,7 +739,6 @@ export function TeleoperationReviewPanel({
           )}
         </>
       )}
-      {error && <p className="text-[10px] leading-relaxed text-danger">{error}</p>}
 
       {!loading &&
         showCameraPreview &&

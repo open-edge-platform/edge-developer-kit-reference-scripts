@@ -1,6 +1,7 @@
 // Copyright (C) 2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 
+import { randomBytes } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -40,7 +41,7 @@ function resolvePayloadSecret(): string {
       'PAYLOAD_SECRET is required in production. Set it in the environment (see .env.example).',
     );
   }
-  return 'development-only-secret';
+  return randomBytes(32).toString('base64url');
 }
 
 export default buildConfig({

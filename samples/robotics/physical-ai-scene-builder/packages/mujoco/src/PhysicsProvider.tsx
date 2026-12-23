@@ -98,6 +98,7 @@ export function PhysicsProvider({
   const mujocoRef = useRef<Mujoco | null>(null);
   const simulationRef = useRef<Simulation | null>(null);
   const loadedSceneKeyRef = useRef<string | null>(null);
+  const loadedXmlRef = useRef<string | null>(null);
   const lastLoadErrorRef = useRef<string | null>(null);
   const getLastLoadError = useCallback(() => lastLoadErrorRef.current, []);
   const loop = useMemo(() => new SimulationLoop(), []);
@@ -157,20 +158,49 @@ export function PhysicsProvider({
       try {
         next = new Simulation(mujoco, xml, name);
       } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        console.error('MuJoCo compilation failed', {
-          message,
-          compileMs: performance.now() - started,
-          previousScene,
-        });
-        const exhausted = /memory|alloc|heap|out of bounds/i.test(message);
-        lastLoadErrorRef.current =
-          message +
-          (exhausted
-            ? ' The browser MuJoCo heap is limited to 2 GiB and compilation temporarily holds both scenes. Simplify meshes and textures or remove objects, then reload the saved scene if the runtime is no longer usable.'
-            : '');
-        setError(lastLoadErrorRef.current);
-        return null;
+        let message = err instanceof Error ? err.message : String(err);
+        let exhausted = /memory|alloc|heap|out of bounds/i.test(message);
+        let retried: Simulation | null = null;
+        const current = simulationRef.current;
+        if (exhausted && current) {
+          // Compiling holds the old and new model at once; free the old one and try once more.
+          loop.setSimulation(null);
+          current.dispose();
+          simulationRef.current = null;
+          try {
+            retried = new Simulation(mujoco, xml, name);
+          } catch (retryError) {
+            message = retryError instanceof Error ? retryError.message : String(retryError);
+            exhausted = /memory|alloc|heap|out of bounds/i.test(message);
+            const previousXml = loadedXmlRef.current;
+            try {
+              if (previousXml) {
+                const restored = new Simulation(mujoco, previousXml, name);
+                if (inheritedResetPose) restored.setResetPose(inheritedResetPose);
+                simulationRef.current = restored;
+                loop.setSimulation(restored);
+                setSimulationRevision((revision) => revision + 1);
+              }
+            } catch {
+              // The previous scene no longer fits either; the editor reports the load error below.
+            }
+          }
+        }
+        if (!retried) {
+          console.error('MuJoCo compilation failed', {
+            message,
+            compileMs: performance.now() - started,
+            previousScene,
+          });
+          lastLoadErrorRef.current =
+            message +
+            (exhausted
+              ? ' The browser MuJoCo heap is limited to 2 GiB. Simplify meshes and textures or remove objects, then reload the saved scene if the runtime is no longer usable.'
+              : '');
+          setError(lastLoadErrorRef.current);
+          return null;
+        }
+        next = retried;
       }
 
       console.info('MuJoCo compilation completed', {
@@ -199,6 +229,7 @@ export function PhysicsProvider({
       loadedSceneKeyRef.current = sceneKey ?? loadedSceneKeyRef.current;
       setLoadedSceneKey(loadedSceneKeyRef.current);
       setLoadedSceneXml(xml);
+      loadedXmlRef.current = xml;
       return next;
     },
     [loop],
@@ -231,6 +262,7 @@ export function PhysicsProvider({
       simulationRef.current?.dispose();
       simulationRef.current = null;
       loadedSceneKeyRef.current = null;
+      loadedXmlRef.current = null;
       setLoadedSceneKey(null);
       setLoadedSceneXml(null);
       if (mujocoRef.current) clearStagedRuntimeFiles(mujocoRef.current);
